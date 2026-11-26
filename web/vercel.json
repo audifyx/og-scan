@@ -539,6 +539,10 @@
       "schedule": "0 15 * * *"
     },
     {
+      "path": "/api/ogdex/index-run",
+      "schedule": "0 6 * * *"
+    },
+    {
       "path": "/predictions/api/cron/resolve",
       "schedule": "0 8 * * *"
     },

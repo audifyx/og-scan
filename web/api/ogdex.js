@@ -21,6 +21,9 @@ import trade from "./ogdex/_routes/_trade.js";
 import track from "./ogdex/_routes/_track.js";
 import wallet from "./ogdex/_routes/_wallet.js";
 import alertsRun from "./ogdex/_routes/_alerts-run.js";
+import index from "./ogdex/_routes/_index.js";
+import indexRun from "./ogdex/_routes/_index-run.js";
+import indexStats from "./ogdex/_routes/_index-stats.js";
 import alerts from "./ogdex/_routes/_alerts.js";
 import watchlist from "./ogdex/_routes/_watchlist.js";
 import rpc from "./ogdex/_routes/_rpc.js";
@@ -59,6 +62,7 @@ const ROUTES = {
   "openapi.json": openapi, health, balance, safety, xray, swaps, "wallet-tx": walletTx, llms, "llms.txt": llms, leaderboard, trades,
   "referral-leaderboard": referralLeaderboard,
   "alerts-run": alertsRun, research,
+  index, "index-run": indexRun, "index-stats": indexStats,
   "replay-trades": replayTrades,
   "tg-scan": tgScan,
   "tg-webhook": tgWebhook,
