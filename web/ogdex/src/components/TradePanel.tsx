@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback } from "react";
 import { useWallet, getPhantom } from "../lib/wallet";
-import { getBalance, getSafety, SafetyCheck, fmtUsd, compact, mutateAlerts } from "../lib/api";
+import { getBalance, getSafety, getToken, SafetyCheck, fmtUsd, compact, mutateAlerts } from "../lib/api";
 import { Wallet2, Loader2, ArrowDownUp, ExternalLink, CheckCircle2, AlertTriangle, ShieldCheck, ShieldAlert, X, RefreshCw, Lock, Info, Bell, BellPlus } from "lucide-react";
 
 const BUY_PRESETS = [0.1, 0.25, 0.5, 1];
@@ -55,6 +55,15 @@ export default function TradePanel({ mint, symbol, price, icon }: { mint: string
       if (b.ok) setBal({ sol: b.sol, uiAmount: b.token.uiAmount, decimals: b.token.decimals });
     } catch { /* ignore */ } finally { setLoadingBal(false); }
   }, [address, mint]);
+
+  const [solPrice, setSolPrice] = useState<number | null>(null);
+  useEffect(() => {
+    let on = true;
+    getToken("So11111111111111111111111111111111111111112")
+      .then((d: any) => { const p = d?.token?.priceUsd ?? d?.meta?.priceUsd; if (on && typeof p === "number" && p > 0) setSolPrice(p); })
+      .catch(() => {});
+    return () => { on = false; };
+  }, []);
 
   useEffect(() => { loadBal(); }, [loadBal]);
   useEffect(() => { let on = true; setSafety(null); getSafety(mint).then((x) => { if (on && x.ok) setSafety(x); }).catch(() => {}); return () => { on = false; }; }, [mint]);
@@ -205,7 +214,7 @@ export default function TradePanel({ mint, symbol, price, icon }: { mint: string
             <input value={buyAmt} onChange={(e) => { setBuyAmt(e.target.value.replace(/[^0-9.]/g, "")); reset(); }} inputMode="decimal" className="w-full rounded-lg border border-line bg-panel pr-12 pl-3 py-2 text-sm outline-none focus:border-accent/60" placeholder="0.0" />
             <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-muted">SOL</span>
           </div>
-          <div className="mb-3 text-[10px] text-muted">{price && Number(buyAmt) > 0 ? `≈ ${compact((Number(buyAmt) / price))} ${sym}` : "\u00a0"}</div>
+          <div className="mb-3 text-[10px] text-muted">{price && solPrice && Number(buyAmt) > 0 ? `≈ ${compact((Number(buyAmt) * solPrice) / price)} ${sym}` : "\u00a0"}</div>
         </>
       ) : (
         <>
