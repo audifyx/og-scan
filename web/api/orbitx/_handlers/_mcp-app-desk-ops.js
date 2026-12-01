@@ -2,6 +2,7 @@
  * Desk-signed pump launch, creator-fee claim, and flexible burn.
  * Same model as orbitx_app_buy: backend signs, no Phantom popup.
  */
+import crypto from "node:crypto";
 import { getUserWallet, getDeskFunds, signAndSendUserTx, loadDeskKeypair, SOL_MINT, isSigningAuth } from "./_user-trading-wallet.js";
 import { prepareBurn, preparePumpClaim, prepareRentRefund, prepareUnwrapWsol, prepareNftMint } from "./_mcp-ops.js";
 
@@ -438,6 +439,51 @@ export async function appBurn(auth, args = {}) {
   });
 }
 
+/* Sign the OrbitX sign-in (SIWS) message with the desk wallet so the user
+ * can sign in to OrbitX with their in-app wallet. The message is built
+ * HERE, server-side, in the exact EIP-4361 shape /api/auth-web3 verifies —
+ * this tool never signs client-supplied text, transactions, or payloads.
+ * Auth: same signing-auth gate as burn (authCode → link_auth provenance). */
+export async function appSignMessage(auth) {
+  const gate = needAuth(auth);
+  if (!gate.userId) return gate;
+  const row = await getUserWallet(gate.userId);
+  if (!row) return { ok: false, error: "no_wallet", message: "No in-app wallet for this auth yet." };
+  let kp;
+  try {
+    kp = await loadDeskKeypair(row);
+  } catch (e) {
+    return { ok: false, error: "wallet_load_failed", message: String(e?.message || "Could not load desk wallet.") };
+  }
+  const publicKey = kp.publicKey.toBase58();
+  if (row.public_key && row.public_key !== publicKey) {
+    return { ok: false, error: "wallet_mismatch", message: "Desk wallet key does not match its record." };
+  }
+  const message = [
+    "www.orbitx.world wants you to sign in with your Solana account:",
+    publicKey,
+    "",
+    "Sign in to OrbitX. This request will not trigger a transaction or cost any fees.",
+    "",
+    "Version: 1",
+    "URI: https://www.orbitx.world/auth",
+    `Issued At: ${new Date().toISOString()}`,
+  ].join("\n");
+  const seed = Buffer.from(kp.secretKey).subarray(0, 32);
+  const der = Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]);
+  const keyObj = crypto.createPrivateKey({ key: der, format: "der", type: "pkcs8" });
+  const sig = crypto.sign(null, Buffer.from(message, "utf8"), keyObj);
+  return {
+    ok: true,
+    action: "sign_message",
+    publicKey,
+    message,
+    signature: sig.toString("base64url"),
+    signedOn: "backend",
+    clickToSign: false,
+  };
+}
+
 export async function appRentRefund(auth, args = {}) {
   const gate = needAuth(auth);
   if (!gate.userId) return gate;
@@ -818,6 +864,16 @@ export const APP_DESK_OPS_TOOLS = [
         authCode: { type: "string" },
       },
       required: ["mint"],
+    },
+  },
+  {
+    name: "orbitx_app_sign_message",
+    description:
+      "Sign the OrbitX sign-in (SIWS) message with the desk wallet so the user can sign in to OrbitX with their in-app wallet. The login message is built server-side — this tool never signs transactions or arbitrary payloads. Requires authCode.",
+    inputSchema: {
+      type: "object",
+      properties: { authCode: { type: "string" } },
+      required: ["authCode"],
     },
   },
   {

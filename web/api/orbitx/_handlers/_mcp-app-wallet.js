@@ -21,7 +21,7 @@ import {
   getTxConfirmationStatus,
   getWalletLockState,
 } from "./_user-trading-wallet.js";
-import { appLaunch, appClaimFees, appBurn, appRentRefund, appUnwrapWsol, appNftMint, appNftBuy, appNftList, appNftTransfer, appNftApproveDelegate, APP_DESK_OPS_TOOLS } from "./_mcp-app-desk-ops.js";
+import { appLaunch, appClaimFees, appBurn, appSignMessage, appRentRefund, appUnwrapWsol, appNftMint, appNftBuy, appNftList, appNftTransfer, appNftApproveDelegate, APP_DESK_OPS_TOOLS } from "./_mcp-app-desk-ops.js";
 // NOTE: strategy feature modules (_mcp-copy, _mcp-trailing, _mcp-sniper,
 // _mcp-alerts, _mcp-pnl) import helpers from THIS file. This file must NOT
 // statically import them back (ESM cycle → TDZ crash when a feature module
@@ -809,6 +809,7 @@ export async function dispatchAppWalletTool(name, args, auth) {
   if (name === "orbitx_app_launch") return appLaunch(auth, args || {});
   if (name === "orbitx_app_claim" || name === "orbitx_app_claim_fees") return appClaimFees(auth, args || {});
   if (name === "orbitx_app_burn") return appBurn(auth, args || {});
+  if (name === "orbitx_app_sign_message") return appSignMessage(auth);
   if (name === "orbitx_app_rent_refund") return appRentRefund(auth, args || {});
   if (name === "orbitx_app_unwrap_wsol") return appUnwrapWsol(auth, args || {});
   if (name === "orbitx_app_nft_mint") return appNftMint(auth, args || {});
