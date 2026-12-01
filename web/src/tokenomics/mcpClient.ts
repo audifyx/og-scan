@@ -123,6 +123,33 @@ export async function fetchDeskWallet(authCode: string): Promise<DeskWalletInfo>
   };
 }
 
+export type DeskLoginSignature = {
+  ok: boolean;
+  publicKey: string | null;
+  message: string | null;
+  /** base64url ed25519 signature over `message`. */
+  signature: string | null;
+  error?: string;
+  messageText?: string;
+};
+
+/**
+ * Ask the backend to sign the OrbitX sign-in (SIWS) message with the desk
+ * wallet. The message is built server-side — this never signs transactions
+ * or arbitrary payloads. Used to sign in with the in-app wallet.
+ */
+export async function signDeskLoginMessage(authCode: string): Promise<DeskLoginSignature> {
+  const res = await callSupercomputerTool("orbitx_app_sign_message", { authCode });
+  return {
+    ok: res.ok === true,
+    publicKey: typeof res.publicKey === "string" ? res.publicKey : null,
+    message: typeof res.message === "string" && res.ok ? res.message : null,
+    signature: typeof res.signature === "string" ? res.signature : null,
+    error: res.error,
+    messageText: typeof res.message === "string" && !res.ok ? res.message : undefined,
+  };
+}
+
 export type BurnResult = {
   ok: boolean;
   signature: string | null;

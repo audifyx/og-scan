@@ -6,6 +6,9 @@ import { useState } from "react";
 import { Loader2, Wallet } from "lucide-react";
 import { toast } from "sonner";
 import { useOrbitxBilling } from "@/tokenomics/useOrbitxBilling";
+import { getBillingAuthCode } from "@/tokenomics/auth";
+import { signInWithDeskWallet } from "@/lib/walletAuth";
+import { supabase } from "@/lib/supabase";
 import "@/pages/auth.css";
 
 export function shortAddr(a: string, n = 4): string {
@@ -24,17 +27,25 @@ export function InjectWalletButtons({
   const linked = billing.ready && !!billing.wallet;
 
   const run = async () => {
-    if (linked) {
-      onSignedIn?.(false);
-      return;
-    }
     setBusy(true);
     try {
-      billing.beginAuth();
-      // The billing hook resolves the wallet once the auth code lands.
-      onSignedIn?.(false);
+      const authCode = getBillingAuthCode();
+      if (authCode) {
+        // Linked in-app wallet: sign in with it directly (desk-signed SIWS).
+        const { isNew } = await signInWithDeskWallet(authCode);
+        onSignedIn?.(isNew);
+        return;
+      }
+      // No link yet: linking needs a platform session first.
+      const { data } = await supabase.auth.getSession();
+      if (data.session) {
+        billing.beginAuth();
+        onSignedIn?.(false);
+        return;
+      }
+      toast.error("Sign in with X or email first — then your in-app wallet links in one tap.");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Wallet link failed");
+      toast.error(err instanceof Error ? err.message : "Wallet sign-in failed");
     } finally {
       setBusy(false);
     }

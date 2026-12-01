@@ -121,6 +121,45 @@ export async function signInWithWallet(
   }
 }
 
+function base64UrlToBytes(b64url: string): Uint8Array {
+  const b64 = b64url.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+/**
+ * Sign in with the in-app (desk) wallet. The backend signs the SIWS login
+ * message with the desk key (orbitx_app_sign_message, authCode-gated); we
+ * exchange it for a real Supabase session via /api/auth-web3 — same session
+ * an external wallet would get. No popup, no external wallet needed.
+ */
+export async function signInWithDeskWallet(authCode: string): Promise<{ isNew: boolean }> {
+  const { signDeskLoginMessage } = await import("@/tokenomics/mcpClient");
+  const signed = await signDeskLoginMessage(authCode);
+  if (!signed.ok || !signed.message || !signed.signature || !signed.publicKey) {
+    if (signed.error === "auth_required") {
+      throw new Error("Wallet link expired — sign in with X or email, then link your in-app wallet again.");
+    }
+    throw new Error(signed.messageText || "Wallet sign-in failed. Please try again.");
+  }
+  const tokens = await exchangeWeb3Session(signed.message, base64UrlToBytes(signed.signature));
+  const meta = tokens.user?.user_metadata && typeof tokens.user.user_metadata === "object"
+    ? tokens.user.user_metadata as Record<string, unknown>
+    : {};
+  const user = {
+    ...(tokens.user || {}),
+    user_metadata: { ...meta, wallet: signed.publicKey, login: "web3" },
+  };
+  await installSupabaseSession(
+    { access_token: tokens.access_token, refresh_token: tokens.refresh_token },
+    user,
+  );
+  return { isNew: isLikelyNewAuthUser(tokens.user) };
+}
+
 /** One-time legacy migration: verify old email/password server-side and repoint
  *  every user_id row to the connected wallet's account. */
 export async function mergeLegacyAccount(email: string, password: string) {
