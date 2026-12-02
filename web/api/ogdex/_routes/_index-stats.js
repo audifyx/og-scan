@@ -15,7 +15,7 @@ export default async function handler(req, res) {
     const counts = await store.counts();
     const lastRun = await store.getState("last_run").catch(() => null);
     const sweeps = {};
-    for (const k of ["pump_bonding", "pump_graduated", "gt_new_pools", "gt_trending_pools"]) {
+    for (const k of ["gt_pumpfun", "gt_pumpswap", "gt_new_pools", "gt_trending_pools"]) {
       sweeps[k] = await store.getState(`last_sweep:${k}`).catch(() => null);
     }
     const sweepTimes = Object.values(sweeps).map((s) => s?.at).filter(Boolean).sort();

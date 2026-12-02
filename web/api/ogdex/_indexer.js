@@ -16,13 +16,20 @@
  *     driven by pg_cron every 5 min (primary) or the daily Vercel cron
  *     (fallback — see supabase/migrations/20261126_coin_index.sql).
  *
- * Rate-limit reality (measured live 2026-11-26 from this egress IP):
- *   - pump.fun /coins: ~70 rows/call even with limit=200; 429 after ~4
- *     rapid calls. Needs >=2s between pages; 429 stops that source for
- *     the chunk (never retry in-chunk).
- *   - GeckoTerminal: 20/page, 429 after ~4-5 rapid calls; >=2s gaps.
- *   - Jupiter Lite toptraded: HARD cap 100 rows/call (limit=500 -> 100),
- *     rate-limit headers observed (remaining=4). At most 1 call/chunk.
+ * Rate-limit reality (measured live 2026-11-26, re-measured 2026-12-02):
+ *   - pump.fun frontend API is DEAD for servers: /coins returns 404
+ *     "Cannot GET" (Cloudflare challenge on other paths) since Sep 2026.
+ *     Bonding/graduated enumeration therefore comes from GeckoTerminal
+ *     DEX pools: dexes/pump-fun/pools = still-on-the-curve coins,
+ *     dexes/pumpswap/pools = graduated coins (same split the screener's
+ *     DexScreener fallback relies on).
+ *   - GeckoTerminal: 20/page, free depth cap = pages 1-10 (page 11+
+ *     returns 401), 429 after ~4-5 rapid calls; >=2s gaps. Cursors cycle
+ *     pages 1-10; rows persist in the DB, so counts accumulate past one
+ *     cycle's 200-pool window as rankings rotate.
+ *   - Jupiter Lite: toptraded HARD cap 100 rows/call; /tokens/v2/recent
+ *     returns the 30 newest launches (launchpad field included).
+ *     Shared budget ~5 calls/10s — at most 2 calls/chunk here.
  *   - DexScreener search: max 30 pairs — enrichment only, NOT enumerable.
  * Every coin comes from a real source. Nothing is invented.
  *
@@ -44,19 +51,19 @@ import {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// ── Tunables (per-chunk budgets — keep a chunk well under the 90s Vercel cap) ─
+// ── Tunables (per-chunk budgets — keep a chunk well under the 90s cap) ─
 export const DEFAULT_BUDGET = {
-  pumpBondingPages: 2,   // ~140 rows
-  pumpGraduatedPages: 2, // ~140 rows scanned, few graduated (see below)
+  bondingPages: 3,       // GT pump-fun dex pools: 60 pools/chunk
+  graduatedPages: 3,     // GT pumpswap dex pools: 60 pools/chunk
   gtNewPages: 2,         // 40 pools
-  gtTrendingPages: 1,    // 20 pools
+  gtTrendingPages: 2,    // 40 pools
   jupTopTraded: true,    // 1 call, max 100 rows
+  jupRecent: true,       // 1 call, 30 newest launches
   scanCount: 6,          // full re-scans of stalest coins
   staleDays: 7,
 };
-const PUMP_PAGE = 100; // ask 100; API returns ~70
-const PUMP_DELAY_MS = 2000;
-const GT_DELAY_MS = 2000;
+const GT_DELAY_MS = 3000; // 2s gaps still drew 429s mid-chunk (2026-12-02 smoke)
+const GT_MAX_PAGE = 10; // free-tier depth cap: page 11+ returns 401
 const GT_HDR = { Accept: "application/json;version=20230302" };
 
 // Feed type (what the app asks for) -> index state (what is stored).
@@ -230,31 +237,14 @@ export function makeStore() {
   return pgStore();
 }
 
-// ── Source normalizers (same fields as _screener.js normPump/normGecko —
+// ── Source normalizers (same fields as _screener.js normGecko —
 //    those are not exported, so the mapping is duplicated here and kept small) ─
-function normPumpRow(t, state, now) {
-  if (!t || !t.mint) return null;
-  const complete = !!t.complete;
-  const rqr = num(t.real_quote_reserves) || num(t.real_sol_reserves) || 0;
-  const bondingPct = complete ? 100 : (rqr > 0 ? Math.min(100, Math.round((rqr / 85_000_000_000) * 100)) : null);
-  const total = num(t.total_supply) || 1_000_000_000;
-  const mcap = num(t.usd_market_cap);
-  return {
-    mint: t.mint, state, name: t.name || null, symbol: t.symbol || null, icon: t.image_uri || t.image || null,
-    price_usd: mcap && total ? mcap / total : null, mcap, fdv: null, liquidity: null,
-    holders: num(t.holder_count), volume_24h: null, buys_24h: null, sells_24h: null,
-    change_24h: null, change_1h: null, bonding_pct: bondingPct,
-    pool_address: null, dex_id: "pumpfun",
-    created_at: t.created_timestamp ? new Date(t.created_timestamp).toISOString() : null,
-    last_seen_at: now, raw: { source: "pumpfun", complete, lastTrade: t.last_trade_timestamp || null },
-  };
-}
 function mintFromGtId(id) {
   if (!id || typeof id !== "string") return null;
   const i = id.indexOf("_");
   return i >= 0 ? id.slice(i + 1) : null;
 }
-function normGtRow(item, tokenMap, state, now) {
+function normGtRow(item, tokenMap, state, now, bondingPct = null) {
   if (!item) return null;
   const a = item.attributes || {};
   const rel = item.relationships || {};
@@ -270,7 +260,9 @@ function normGtRow(item, tokenMap, state, now) {
     liquidity: num(a.reserve_in_usd), holders: null, volume_24h: num(a.volume_usd?.h24),
     buys_24h: num(a.transactions?.h24?.buys), sells_24h: num(a.transactions?.h24?.sells),
     change_24h: num(a.price_change_percentage?.h24), change_1h: num(a.price_change_percentage?.h1),
-    bonding_pct: null, pool_address: a.address || mintFromGtId(item.id) || null, dex_id: "geckoterminal",
+    // GT cannot see the bonding curve: bonding_pct stays null (unknown,
+    // never 0) except graduated, where 100 is true by definition.
+    bonding_pct: bondingPct, pool_address: a.address || mintFromGtId(item.id) || null, dex_id: "geckoterminal",
     created_at: a.pool_created_at || null, last_seen_at: now,
     raw: { source: "geckoterminal", pool: item.id || null },
   };
@@ -290,27 +282,20 @@ function normJupRow(t, now) {
 }
 
 // ── Source fetchers (each returns {rows, ratelimited, error}) ───────────────
-async function fetchPumpPage(sort, offset) {
-  const url = `https://frontend-api-v3.pump.fun/coins?limit=${PUMP_PAGE}&offset=${offset}&sort=${sort}&order=DESC&includeNsfw=false`;
-  try {
-    const r = await fetch(url, { headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(15000) });
-    if (r.status === 429) return { rows: [], ratelimited: true };
-    if (!r.ok) return { rows: [], error: `pump ${r.status}` };
-    const data = await r.json();
-    return { rows: Array.isArray(data) ? data : (data.coins || []) };
-  } catch (e) { return { rows: [], error: `pump ${e.message}` }; }
-}
-async function fetchGtPage(kind, page) {
-  const url = `https://api.geckoterminal.com/api/v2/networks/solana/${kind}?page=${page}&include=base_token`;
+// path is a GT pools path: "new_pools", "trending_pools", or
+// "dexes/<dex-id>/pools" (pump-fun = bonding, pumpswap = graduated).
+async function fetchGtPage(path, page) {
+  const url = `https://api.geckoterminal.com/api/v2/networks/solana/${path}?page=${page}&include=base_token`;
   try {
     const r = await fetch(url, { headers: GT_HDR, signal: AbortSignal.timeout(15000) });
     if (r.status === 429) return { rows: [], tokenMap: {}, ratelimited: true };
-    if (!r.ok) return { rows: [], tokenMap: {}, error: `gt ${kind} ${r.status}` };
+    if (r.status === 401) return { rows: [], tokenMap: {}, depthCapped: true }; // free depth cap (page 11+)
+    if (!r.ok) return { rows: [], tokenMap: {}, error: `gt ${path} ${r.status}` };
     const j = await r.json();
     const tokenMap = {};
     for (const inc of (j.included || [])) if (inc.type === "token") tokenMap[inc.id] = inc.attributes;
     return { rows: j.data || [], tokenMap };
-  } catch (e) { return { rows: [], tokenMap: {}, error: `gt ${kind} ${e.message}` }; }
+  } catch (e) { return { rows: [], tokenMap: {}, error: `gt ${path} ${e.message}` }; }
 }
 
 // ── Full scan for one mint — SAME pipeline as /token (Solana path), minus
@@ -419,60 +404,39 @@ export async function runIndexChunk(opts = {}) {
   const now = new Date().toISOString();
   const summary = { ok: true, at: now, upserted: 0, scanned: 0, scanFailed: 0, ratelimited: [], errors: [], sources: {} };
 
-  async function sweepPump(stateKey, completeWanted, pages, sort) {
-    const cur = (await store.getState(`cursor:${stateKey}`)) || { offset: 0 };
-    let offset = Number(cur.offset) || 0;
-    let seen = 0, kept = 0, swept = false, limited = false;
-    for (let p = 0; p < pages; p++) {
-      const { rows, ratelimited, error } = await fetchPumpPage(sort, offset);
-      if (ratelimited) { limited = true; summary.ratelimited.push(stateKey); break; }
-      if (error) { summary.errors.push(`${stateKey}: ${error}`); break; }
-      if (!rows.length) { offset = 0; swept = true; break; }
-      const state = completeWanted ? "graduated" : "bonding";
-      const normed = rows.filter((c) => !!c.complete === completeWanted).map((c) => normPumpRow(c, state, now)).filter(Boolean);
-      seen += rows.length; kept += normed.length;
-      if (normed.length) summary.upserted += await store.upsertRows(normed);
-      // Exhaustion is an EMPTY page only: pump.fun returns ~70 rows even
-      // when asked for 100, so "fewer than requested" is normal, not the end.
-      // The offset keeps advancing run over run; a reset happens when the
-      // window is finally empty (or a fresh deploy clears the cursor).
-      offset += rows.length;
-      await sleep(PUMP_DELAY_MS);
-    }
-    await store.setState(`cursor:${stateKey}`, { offset, updatedAt: now });
-    if (swept) await store.setState(`last_sweep:${stateKey}`, { at: now });
-    return { seen, kept, offset, swept, ratelimited: limited };
-  }
-
-  async function sweepGt(kind, state, pages) {
-    const cur = (await store.getState(`cursor:gt_${kind}`)) || { page: 1 };
+  async function sweepGt(key, path, state, pages, bondingPct = null) {
+    const cur = (await store.getState(`cursor:${key}`)) || { page: 1 };
     let page = Number(cur.page) || 1;
+    if (page < 1 || page > GT_MAX_PAGE) page = 1;
     let seen = 0, kept = 0, swept = false, limited = false;
     for (let p = 0; p < pages; p++) {
-      const { rows, tokenMap, ratelimited, error } = await fetchGtPage(kind, page);
-      if (ratelimited) { limited = true; summary.ratelimited.push(`gt_${kind}`); break; }
-      if (error) { summary.errors.push(`gt_${kind}: ${error}`); break; }
+      const { rows, tokenMap, ratelimited, depthCapped, error } = await fetchGtPage(path, page);
+      if (ratelimited) { limited = true; summary.ratelimited.push(key); break; }
+      if (depthCapped) { page = 1; swept = true; break; }
+      if (error) { summary.errors.push(`${key}: ${error}`); break; }
       if (!rows.length) { page = 1; swept = true; break; }
-      const normed = rows.map((it) => normGtRow(it, tokenMap, state, now)).filter(Boolean);
+      const normed = rows.map((it) => normGtRow(it, tokenMap, state, now, bondingPct)).filter(Boolean);
       seen += rows.length; kept += normed.length;
       if (normed.length) summary.upserted += await store.upsertRows(normed);
       page += 1;
+      if (page > GT_MAX_PAGE) { page = 1; swept = true; }
       await sleep(GT_DELAY_MS);
     }
-    await store.setState(`cursor:gt_${kind}`, { page, updatedAt: now });
-    if (swept) await store.setState(`last_sweep:gt_${kind}`, { at: now });
+    await store.setState(`cursor:${key}`, { page, updatedAt: now });
+    if (swept) await store.setState(`last_sweep:${key}`, { at: now });
     return { seen, kept, page, swept, ratelimited: limited };
   }
 
   // 1. Enumerate — bounded pages per source, cursors persist between runs.
-  // NOTE on graduated: pump.fun has no complete=true filter, and newest-first
-  // paging is ~99% bonding coins (measured: 2 graduated / 200 newest). The
-  // graduated cursor still advances every run, so the sweep walks deeper
-  // over time; high-volume graduated coins also arrive via Jupiter/GT.
-  summary.sources.pump_bonding = await sweepPump("pump_bonding", false, budget.pumpBondingPages, "created_timestamp");
-  summary.sources.pump_graduated = await sweepPump("pump_graduated", true, budget.pumpGraduatedPages, "created_timestamp");
-  summary.sources.gt_new = await sweepGt("new_pools", "new", budget.gtNewPages);
-  summary.sources.gt_trending = await sweepGt("trending_pools", "trending", budget.gtTrendingPages);
+  // pump.fun's own API is dead for servers, so bonding/graduated come from
+  // GT DEX pools: pump-fun pools exist only while a coin is on the curve;
+  // pumpswap pools exist only after graduation. GT free depth is pages
+  // 1-10 (200 pools/source/cycle); rows persist for 7 days, so section
+  // counts accumulate beyond one cycle as pool rankings rotate.
+  summary.sources.gt_pumpfun = await sweepGt("gt_pumpfun", "dexes/pump-fun/pools", "bonding", budget.bondingPages);
+  summary.sources.gt_pumpswap = await sweepGt("gt_pumpswap", "dexes/pumpswap/pools", "graduated", budget.graduatedPages, 100);
+  summary.sources.gt_new = await sweepGt("gt_new_pools", "new_pools", "new", budget.gtNewPages);
+  summary.sources.gt_trending = await sweepGt("gt_trending_pools", "trending_pools", "trending", budget.gtTrendingPages);
   if (budget.jupTopTraded) {
     try {
       const data = await jup("/tokens/v2/toptraded/24h?limit=100");
@@ -482,6 +446,26 @@ export async function runIndexChunk(opts = {}) {
     } catch (e) {
       summary.sources.jupiter_toptraded = { seen: 0, kept: 0, error: String(e?.message || e) };
       summary.errors.push(`jupiter: ${e?.message || e}`);
+    }
+  }
+  if (budget.jupRecent) {
+    try {
+      const data = await jup("/tokens/v2/recent");
+      const rows = Array.isArray(data) ? data : [];
+      // Newest launches: pump.fun ones are on the bonding curve (a rare
+      // instant graduate is reclassified by the pumpswap sweep); other
+      // launchpads land in "new". normJupRow stamps trending, so restamp.
+      const normed = rows.map((t) => {
+        const r = normJupRow(t, now);
+        if (!r) return null;
+        r.state = t.launchpad === "pump.fun" ? "bonding" : "new";
+        return r;
+      }).filter(Boolean);
+      summary.sources.jupiter_recent = { seen: rows.length, kept: normed.length };
+      if (normed.length) summary.upserted += await store.upsertRows(normed);
+    } catch (e) {
+      summary.sources.jupiter_recent = { seen: 0, kept: 0, error: String(e?.message || e) };
+      summary.errors.push(`jupiter_recent: ${e?.message || e}`);
     }
   }
 

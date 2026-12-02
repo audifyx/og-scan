@@ -8,10 +8,10 @@
  *   Authorization: Bearer <secret>  |  x-cron-secret: <secret>
  *
  * Query knobs (all optional, all bounded):
- *   ?pages=<pump pages per source, default 2, max 5>
- *   ?gtpages=<geckoterminal pages per source, default 2, max 5>
+ *   ?pages=<GT dex-pool pages for bonding+graduated, default 3, max 5>
+ *   ?gtpages=<GT pages for new+trending, default 2, max 5>
  *   ?scans=<full re-scans of stalest coins, default 6, max 15>
- *   ?nojup=1  (skip the Jupiter toptraded call this run)
+ *   ?nojup=1  (skip the Jupiter calls this run)
  * -> {ok, at, upserted, scanned, scanFailed, ratelimited, errors, sources, ms}
  */
 import { send } from "../_lib.js";
@@ -40,11 +40,12 @@ export default async function handler(req, res) {
   }
   const url = new URL(req.url, "http://x");
   const budget = {
-    pumpBondingPages: clamp(url.searchParams.get("pages"), 2, 5),
-    pumpGraduatedPages: clamp(url.searchParams.get("pages"), 2, 5),
+    bondingPages: clamp(url.searchParams.get("pages"), 3, 5),
+    graduatedPages: clamp(url.searchParams.get("pages"), 3, 5),
     gtNewPages: clamp(url.searchParams.get("gtpages"), 2, 5),
-    gtTrendingPages: clamp(url.searchParams.get("gtpages"), 1, 5),
+    gtTrendingPages: clamp(url.searchParams.get("gtpages"), 2, 5),
     jupTopTraded: url.searchParams.get("nojup") !== "1",
+    jupRecent: url.searchParams.get("nojup") !== "1",
     scanCount: clamp(url.searchParams.get("scans"), 6, 15),
     staleDays: 7,
   };
