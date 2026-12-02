@@ -115,6 +115,16 @@ function pgStore() {
     },
     async upsertRows(rows) {
       if (!rows.length) return 0;
+      // One mint can appear several times in a batch (GT lists multiple
+      // pools per token; Jupiter recent can repeat a launch). Postgres
+      // rejects ON CONFLICT DO UPDATE touching a row twice in one command
+      // (21000), so dedupe by mint first — keep the deepest-liquidity row.
+      const byMint = new Map();
+      for (const r of rows) {
+        const prev = byMint.get(r.mint);
+        if (!prev || (Number(r.liquidity) || 0) > (Number(prev.liquidity) || 0)) byMint.set(r.mint, r);
+      }
+      rows = [...byMint.values()];
       let n = 0;
       for (let i = 0; i < rows.length; i += 50) {
         // PostgREST bulk insert requires EVERY object in a batch to have
