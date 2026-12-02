@@ -125,6 +125,20 @@ function pgStore() {
         if (!prev || (Number(r.liquidity) || 0) > (Number(prev.liquidity) || 0)) byMint.set(r.mint, r);
       }
       rows = [...byMint.values()];
+      // Graduation is sticky: a coin seen on pumpswap HAS graduated, and
+      // later trending/new/bonding sightings must not restamp it out of the
+      // migrated section (that churn capped migrated ~185 live). Force
+      // state back to graduated for mints already graduated; fresh
+      // price/volume from the incoming row still lands.
+      const nonGrad = rows.filter((r) => r.state !== "graduated");
+      if (nonGrad.length) {
+        const inList = nonGrad.map((r) => `"${r.mint}"`).join(",");
+        const gr = await req(`/ox_coin_index?select=mint&state=eq.graduated&mint=in.(${encodeURIComponent(inList)})`);
+        if (gr.ok) {
+          const gradSet = new Set((await gr.json()).map((x) => x.mint));
+          for (const r of rows) if (gradSet.has(r.mint)) { r.state = "graduated"; r.bonding_pct = 100; }
+        }
+      }
       let n = 0;
       for (let i = 0; i < rows.length; i += 50) {
         // PostgREST bulk insert requires EVERY object in a batch to have
@@ -210,6 +224,8 @@ function jsonStore(path) {
       for (const r of rows) {
         const prev = db.rows[r.mint];
         const clean = stripNulls(r);
+        // Graduation is sticky (parity with the Postgres store).
+        if (prev?.state === "graduated" && clean.state !== "graduated") { clean.state = "graduated"; clean.bonding_pct = 100; }
         db.rows[r.mint] = { ...prev, ...clean, first_seen_at: prev?.first_seen_at || r.first_seen_at || now, updated_at: now };
       }
       save(db); return rows.length;
