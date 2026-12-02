@@ -13,6 +13,16 @@ import {
 } from "lucide-react";
 import type { DexPair, ForensicsPayload, ResearchPayload, SafetyPayload, TokenPayload, DevWalletIntel } from "../api/client";
 import { isValidMint } from "../api/client";
+
+/** Scanner links preserve embed mode: when this page is embedded in the
+ *  OrbitX Mobile app (?embed=1), following a mint link stays embedded
+ *  instead of bouncing back to the full website chrome. */
+function scannerHref(mint: string): string {
+  const embed =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("embed") === "1";
+  return `/scanner/${mint}${embed ? "?embed=1" : ""}`;
+}
 import {
   adaptSourceTrace,
   ageLabel,
@@ -1937,7 +1947,7 @@ export function DevFingerprintPanel({
             const outcome = asStr(o?.outcome) ?? "unknown";
             return mint ? (
               <p key={mint} style={{ margin: "0.15rem 0", fontSize: "0.8rem" }}>
-                <a href={`/scanner/${mint}`} className="oxc-mono">{short(mint)}</a> — {outcome}
+                <a href={scannerHref(mint)} className="oxc-mono">{short(mint)}</a> — {outcome}
               </p>
             ) : null;
           })}
@@ -2277,7 +2287,7 @@ export function CopycatPanel({ research }: { research: ResearchPayload | null })
           <CheckRow label="Copycats found" value={`${clones.length}`} state="warn" badge="Copycat" hint="Other mints reusing this name or ticker." />
           {clones.slice(0, 8).map((c) => (
             <p key={c.mint ?? c.name} style={{ margin: "0.2rem 0", fontSize: "0.8rem" }}>
-              <a href={`/scanner/${c.mint ?? ""}`} className="oxc-mono">{short(c.mint ?? "")}</a>
+              <a href={scannerHref(c.mint ?? "")} className="oxc-mono">{short(c.mint ?? "")}</a>
               {" — "}{c.name ?? "?"} ({c.symbol ?? "?"}){c.mcap != null ? ` · ${fmtUsd(c.mcap)}` : ""}
             </p>
           ))}
@@ -2513,7 +2523,7 @@ export function RugRadarLeaderboardPanel() {
               <tr key={t.mint} style={{ borderTop: "1px solid #222" }}>
                 <td style={{ padding: "0.3rem 0", color: "#ffffff", fontWeight: 700 }}>{i + 1}</td>
                 <td>
-                  <a href={`/scanner/${t.mint}`} style={{ color: "#ffffff", fontWeight: 700 }}>
+                  <a href={scannerHref(t.mint)} style={{ color: "#ffffff", fontWeight: 700 }}>
                     {t.symbol ? `$${t.symbol}` : `${t.mint.slice(0, 4)}…${t.mint.slice(-4)}`}
                   </a>
                   {t.scanCount > 1 && <span style={{ color: "#9a9a9a", fontSize: "0.75rem" }}> · {t.scanCount} scans</span>}

@@ -166,8 +166,13 @@ function CompareView({ mintA, compareMints }: { mintA: string; compareMints: str
   const intels = [intelA, intelB, intelC, intelD];
   const summaries = intels.slice(0, 1 + compareMints.length).map(summarize);
   const title = summaries.map((s) => s.symbol ?? "token").join(" vs ");
+  const embedSuffix = new URLSearchParams(location.search).get("embed") === "1" ? "&embed=1" : "";
   const goCompare = (mints: string[]) =>
-    navigate(mints.length ? `${base}/${mintA}?compare=${mints.join(",")}` : `${base}/${mintA}`);
+    navigate(
+      mints.length
+        ? `${base}/${mintA}?compare=${mints.join(",")}${embedSuffix}`
+        : `${base}/${mintA}${embedSuffix ? "?embed=1" : ""}`,
+    );
   return (
     <Section title={`Cross-scan compare — ${title}`}>
       <CrossScanComparePanel
@@ -177,7 +182,9 @@ function CompareView({ mintA, compareMints }: { mintA: string; compareMints: str
           if (m === mintA) {
             const [next, ...rest] = compareMints;
             if (!next) return;
-            navigate(`${base}/${next}${rest.length ? `?compare=${rest.join(",")}` : ""}`);
+            navigate(
+              `${base}/${next}${rest.length ? `?compare=${rest.join(",")}${embedSuffix}` : embedSuffix ? "?embed=1" : ""}`,
+            );
           } else {
             goCompare(compareMints.filter((x) => x !== m));
           }
@@ -417,6 +424,11 @@ export default function TokenScanner() {
   const intel = useTokenIntel(routeMint || null);
   const teamA = intel as unknown as TeamAIntel;
   const [searchParams, setSearchParams] = useSearchParams();
+  // Embed mode (?embed=1): the OrbitX Mobile app embeds this scanner
+  // directly in its token pages. The standalone site chrome (nav row +
+  // sticky mint search) is hidden so the scan itself fills the app tab;
+  // verdict, tabs and every panel stay. Marker: orbitx-scanner-embed-v1
+  const embed = searchParams.get("embed") === "1";
   // Tabbed dashboard — one group visible at a time so the verdict is
   // above the fold instead of 45 stacked sections. Synced to ?tab= so
   // a tab deep-links.
@@ -446,7 +458,7 @@ export default function TokenScanner() {
     e.preventDefault();
     const m = draft.trim();
     if (!isValidMint(m)) return;
-    navigate(isV2 ? `${scannerBase}/${m}` : `/intel/scan/${m}`);
+    navigate(`${isV2 ? `${scannerBase}/${m}` : `/intel/scan/${m}`}${embed ? "?embed=1" : ""}`);
   }
 
   const mcap = Number(intel.token?.marketCap ?? intel.token?.mcap ?? NaN);
@@ -612,11 +624,13 @@ export default function TokenScanner() {
   // with position:relative + z-index:1 (see .oxc-root); do the same here so
   // every mount of this page sits above the atmosphere.
   return (
-    <div style={{ position: "relative", zIndex: 1 }}>
+    <div style={{ position: "relative", zIndex: 1 }} data-scanner-embed={embed ? "orbitx-scanner-embed-v1" : undefined}>
       {/* Standalone chrome for the canonical /scanner route — the page is
         * a real destination now, not a fragment of the Terminal. Inside
-        * /intel or /os the shell already provides nav, so skip it there. */}
-      {location.pathname.startsWith("/scanner") && (
+        * /intel or /os the shell already provides nav, so skip it there.
+        * Embed mode (OrbitX Mobile token pages) hides it too — the app
+        * provides its own chrome around the embedded scan. */}
+      {!embed && location.pathname.startsWith("/scanner") && (
         <div
           style={{
             display: "flex",
@@ -678,6 +692,9 @@ export default function TokenScanner() {
         </header>
       )}
 
+      {/* Sticky mint search — hidden in embed mode: the app already knows
+        * the mint, and its token page is the search surface. */}
+      {!embed && (
       <form className="oxc-panel" onSubmit={onSubmit} style={{ ...termPanel, marginBottom: "1rem", position: "sticky", top: 0, zIndex: 30 }}>
         <div className="oxc-input-row">
           <input
@@ -697,6 +714,7 @@ export default function TokenScanner() {
           )}
         </div>
       </form>
+      )}
 
       {!intel.mint && <p className="oxc-empty">Enter a mint to run the full intelligence pass.</p>}
       {intel.loading && <p className="oxc-empty oxc-pulse">Composing safety · forensics · market…</p>}
@@ -1077,7 +1095,7 @@ export default function TokenScanner() {
                         error: intel.error,
                       },
                     ]}
-                    onAddMint={(m) => navigate(`${scannerBase}/${intel.mint}?compare=${m}`)}
+                    onAddMint={(m) => navigate(`${scannerBase}/${intel.mint}?compare=${m}${embed ? "&embed=1" : ""}`)}
                   />
                 </Section>
               )}
