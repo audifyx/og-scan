@@ -414,27 +414,50 @@ export async function runIndexChunk(opts = {}) {
   const now = new Date().toISOString();
   const summary = { ok: true, at: now, upserted: 0, scanned: 0, scanFailed: 0, ratelimited: [], errors: [], sources: {} };
 
-  async function sweepGt(key, path, state, pages, bondingPct = null) {
-    const cur = (await store.getState(`cursor:${key}`)) || { page: 1 };
-    let page = Number(cur.page) || 1;
-    if (page < 1 || page > GT_MAX_PAGE) page = 1;
-    let seen = 0, kept = 0, swept = false, limited = false;
-    for (let p = 0; p < pages; p++) {
-      const { rows, tokenMap, ratelimited, depthCapped, error } = await fetchGtPage(path, page);
-      if (ratelimited) { limited = true; summary.ratelimited.push(key); break; }
-      if (depthCapped) { page = 1; swept = true; break; }
-      if (error) { summary.errors.push(`${key}: ${error}`); break; }
-      if (!rows.length) { page = 1; swept = true; break; }
-      const normed = rows.map((it) => normGtRow(it, tokenMap, state, now, bondingPct)).filter(Boolean);
-      seen += rows.length; kept += normed.length;
-      if (normed.length) summary.upserted += await store.upsertRows(normed);
-      page += 1;
-      if (page > GT_MAX_PAGE) { page = 1; swept = true; }
-      await sleep(GT_DELAY_MS);
+  // GT sources are swept ROUND-ROBIN (one page per source per round), not
+  // source-by-source: on Render's shared egress IP the free GT quota often
+  // allows only 2-3 calls before 429, and sequential sweeps starved the
+  // later sources (pumpswap/new/trending) chunk after chunk (2026-12-02).
+  // On 429 a source waits once (15s) and retries its page before giving up
+  // for this chunk; cursors only advance on success, as before.
+  async function sweepGtRoundRobin(specs) {
+    const jobs = [];
+    for (const s of specs) {
+      const cur = (await store.getState(`cursor:${s.key}`)) || { page: 1 };
+      let page = Number(cur.page) || 1;
+      if (page < 1 || page > GT_MAX_PAGE) page = 1;
+      jobs.push({ ...s, page, seen: 0, kept: 0, swept: false, limited: false, done: s.pages <= 0, retried: false });
     }
-    await store.setState(`cursor:${key}`, { page, updatedAt: now });
-    if (swept) await store.setState(`last_sweep:${key}`, { at: now });
-    return { seen, kept, page, swept, ratelimited: limited };
+    const maxRounds = Math.max(0, ...jobs.map((j) => j.pages));
+    for (let round = 0; round < maxRounds; round++) {
+      for (const job of jobs) {
+        if (job.done || round >= job.pages) continue;
+        let res = await fetchGtPage(job.path, job.page);
+        if (res.ratelimited && !job.retried) {
+          job.retried = true;
+          await sleep(15000);
+          res = await fetchGtPage(job.path, job.page);
+        }
+        const { rows, tokenMap, ratelimited, depthCapped, error } = res;
+        if (ratelimited) { job.limited = true; job.done = true; summary.ratelimited.push(job.key); continue; }
+        if (depthCapped) { job.page = 1; job.swept = true; job.done = true; continue; }
+        if (error) { summary.errors.push(`${job.key}: ${error}`); job.done = true; continue; }
+        if (!rows.length) { job.page = 1; job.swept = true; job.done = true; continue; }
+        const normed = rows.map((it) => normGtRow(it, tokenMap, job.state, now, job.bondingPct ?? null)).filter(Boolean);
+        job.seen += rows.length; job.kept += normed.length;
+        if (normed.length) summary.upserted += await store.upsertRows(normed);
+        job.page += 1;
+        if (job.page > GT_MAX_PAGE) { job.page = 1; job.swept = true; job.done = true; }
+        await sleep(GT_DELAY_MS);
+      }
+    }
+    const out = {};
+    for (const job of jobs) {
+      await store.setState(`cursor:${job.key}`, { page: job.page, updatedAt: now });
+      if (job.swept) await store.setState(`last_sweep:${job.key}`, { at: now });
+      out[job.key] = { seen: job.seen, kept: job.kept, page: job.page, swept: job.swept, ratelimited: job.limited };
+    }
+    return out;
   }
 
   // 1. Enumerate — bounded pages per source, cursors persist between runs.
@@ -443,10 +466,16 @@ export async function runIndexChunk(opts = {}) {
   // pumpswap pools exist only after graduation. GT free depth is pages
   // 1-10 (200 pools/source/cycle); rows persist for 7 days, so section
   // counts accumulate beyond one cycle as pool rankings rotate.
-  summary.sources.gt_pumpfun = await sweepGt("gt_pumpfun", "dexes/pump-fun/pools", "bonding", budget.bondingPages);
-  summary.sources.gt_pumpswap = await sweepGt("gt_pumpswap", "dexes/pumpswap/pools", "graduated", budget.graduatedPages, 100);
-  summary.sources.gt_new = await sweepGt("gt_new_pools", "new_pools", "new", budget.gtNewPages);
-  summary.sources.gt_trending = await sweepGt("gt_trending_pools", "trending_pools", "trending", budget.gtTrendingPages);
+  const gtResults = await sweepGtRoundRobin([
+    { key: "gt_pumpfun", path: "dexes/pump-fun/pools", state: "bonding", pages: budget.bondingPages },
+    { key: "gt_pumpswap", path: "dexes/pumpswap/pools", state: "graduated", pages: budget.graduatedPages, bondingPct: 100 },
+    { key: "gt_new_pools", path: "new_pools", state: "new", pages: budget.gtNewPages },
+    { key: "gt_trending_pools", path: "trending_pools", state: "trending", pages: budget.gtTrendingPages },
+  ]);
+  summary.sources.gt_pumpfun = gtResults.gt_pumpfun;
+  summary.sources.gt_pumpswap = gtResults.gt_pumpswap;
+  summary.sources.gt_new = gtResults.gt_new_pools;
+  summary.sources.gt_trending = gtResults.gt_trending_pools;
   if (budget.jupTopTraded) {
     try {
       const data = await jup("/tokens/v2/toptraded/24h?limit=100");
