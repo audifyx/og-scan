@@ -1,31 +1,35 @@
-// OrbitX media-upload — the ONLY way social post media reaches storage.
+// OrbitX media-upload — the ONLY way social post media AND DM media
+// reach storage.
 //
-// The mobile app never uploads post media directly to a bucket. It posts
+// The mobile app never uploads media directly to a bucket. It posts
 // the file here; this function decides from the actual BYTES (never the
-// declared MIME type or filename) whether the file is a supported image
-// or video inside the OrbitX limits, then writes it to storage with a
-// server-generated name. Anything else is rejected before it can land:
+// declared MIME type or filename) whether the file is a supported image,
+// video or voice note inside the OrbitX limits, then writes it to storage
+// with a server-generated name. Anything else is rejected before it lands:
 //
 //   images  JPEG / PNG / WebP / GIF          < 5 MB
 //   videos  MP4 / MOV / WebM                 <= 15 MB and <= 60 s
+//   audio   M4A / AAC / MP3 / OGG (DM only)  <= 5 MB
 //
 // Validation layers:
 //   1. Auth: a real signed-in user JWT (anon tokens rejected).
 //   2. Size caps per sniffed type (hard 15 MB ceiling before sniffing).
 //   3. Magic-byte sniffing + structural checks (PNG IEND tail, JPEG EOI
 //      tail, GIF trailer, WebP RIFF size, MP4 ftyp brand allowlist,
-//      WebM DocType must be "webm"). Trailing payloads after an image's
+//      WebM DocType must be "webm", M4A audio-only track check, MP3/ADTS
+//      frame walks, OGG codec header). Trailing payloads after an image's
 //      end marker (polyglot trick) are rejected.
 //   4. Video duration parsed from the container itself (MP4/MOV mvhd,
 //      WebM EBML Duration) — client-reported duration is never trusted.
 //      A video whose duration cannot be parsed is rejected, not waved in.
-//   5. Per-user rate limit (40 uploads/hour across social buckets).
+//   5. Per-user rate limit (40 uploads/hour across media buckets).
 //   6. Server-generated object name `<uid>/<uuid>.<ext-from-sniffed-type>`
 //      — user-supplied names/extensions never reach storage.
 // Storage buckets ALSO carry file_size_limit + allowed_mime_types and
-// own-folder RLS (migration 20261202_social_media.sql) as a second wall.
+// RLS with no client write path (migrations 20261202_social_media.sql,
+// 20261202_dm_media_lockdown.sql) as a second wall.
 //
-// Request: POST multipart/form-data { file: <binary>, scope: "post" | "community" }
+// Request: POST multipart/form-data { file: <binary>, scope: "post" | "community" | "dm" }
 // Response: { ok:true, url, path, media_type, mime, size, width, height, duration_ms }
 //        or { ok:false, code, error } with a user-readable error string.
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
@@ -44,6 +48,7 @@ const CORS = {
 const IMAGE_MAX = 5 * 1024 * 1024; // images must be UNDER 5 MB (strictly <)
 const VIDEO_MAX = 15 * 1024 * 1024; // videos at most 15 MB
 const VIDEO_MAX_MS = 60_000; // videos at most 1 minute
+const AUDIO_MAX = 5 * 1024 * 1024; // voice notes at most 5 MB
 const RATE_LIMIT_PER_HOUR = 40;
 
 function fail(status: number, code: string, error: string): Response {
@@ -90,7 +95,7 @@ function u16be(b: Uint8Array, off: number): number {
 }
 
 interface Sniffed {
-  kind: "image" | "video";
+  kind: "image" | "video" | "audio";
   mime: string;
   ext: string;
   width: number | null;
@@ -206,10 +211,12 @@ function readBox(b: Uint8Array, off: number, end: number): Box | null {
   return { type, start: off, size, header };
 }
 
-function parseMp4Duration(b: Uint8Array, moov: Box): { durationMs: number | null; width: number | null; height: number | null } {
+function parseMp4Duration(b: Uint8Array, moov: Box): { durationMs: number | null; width: number | null; height: number | null; hasVideo: boolean; hasAudio: boolean } {
   let durationMs: number | null = null;
   let width: number | null = null;
   let height: number | null = null;
+  let hasVideo = false;
+  let hasAudio = false;
   let off = moov.start + moov.header;
   const end = moov.start + moov.size;
   while (off < end) {
@@ -244,20 +251,37 @@ function parseMp4Duration(b: Uint8Array, moov: Box): { durationMs: number | null
             width = w;
             height = h;
           }
+        } else if (tBox.type === "mdia") {
+          // mdia → hdlr: handler_type at content+8 ("vide"/"soun"/...).
+          let mOff = tBox.start + tBox.header;
+          const mEnd = tBox.start + tBox.size;
+          while (mOff < mEnd) {
+            const mBox = readBox(b, mOff, mEnd);
+            if (!mBox) break;
+            if (mBox.type === "hdlr" && mBox.size >= mBox.header + 12) {
+              const handler = ascii(b, mBox.start + mBox.header + 8, 4);
+              if (handler === "vide") hasVideo = true;
+              if (handler === "soun") hasAudio = true;
+            }
+            mOff += mBox.size;
+          }
         }
         tOff += tBox.size;
       }
     }
     off += box.size;
   }
-  return { durationMs, width, height };
+  return { durationMs, width, height, hasVideo, hasAudio };
 }
+
+const M4A_BRANDS = new Set(["M4A ", "M4B "]);
 
 function sniffMp4(b: Uint8Array): Sniffed | null {
   if (b.length < 16 || ascii(b, 4, 4) !== "ftyp") return null;
   const brand = ascii(b, 8, 4);
   const isMov = MOV_BRANDS.has(brand);
-  if (!isMov && !MP4_BRANDS.has(brand)) return null;
+  const isM4aBrand = M4A_BRANDS.has(brand);
+  if (!isMov && !isM4aBrand && !MP4_BRANDS.has(brand)) return null;
   // Walk top-level boxes to find moov (may sit after mdat in some files).
   let moov: Box | null = null;
   let off = 0;
@@ -268,7 +292,19 @@ function sniffMp4(b: Uint8Array): Sniffed | null {
     off += box.size;
   }
   if (!moov) return null;
-  const { durationMs, width, height } = parseMp4Duration(b, moov);
+  const { durationMs, width, height, hasVideo, hasAudio } = parseMp4Duration(b, moov);
+  // Audio-only MP4 family = voice note. Phone recorders write M4A/M4B
+  // brands, but Android's muxer often writes mp42/isom — the track
+  // handlers decide, not the brand alone. A file with a video track is
+  // a video even under an M4A brand.
+  if (!hasVideo && hasAudio) {
+    return { kind: "audio", mime: "audio/mp4", ext: "m4a", width: null, height: null, durationMs };
+  }
+  if (isM4aBrand) return null; // M4A brand without a clean audio track: reject
+  if (!hasVideo && !hasAudio) {
+    // No handler info parsed (exotic box layout): fall back to tkhd dims.
+    if (width === null) return null;
+  }
   return {
     kind: "video",
     mime: isMov ? "video/quicktime" : "video/mp4",
@@ -393,8 +429,98 @@ function sniffWebm(b: Uint8Array): Sniffed | null {
   return { kind: "video", mime: "video/webm", ext: "webm", width: null, height: null, durationMs };
 }
 
+// ---------------------------------------------------------------------------
+// Audio sniffing (voice notes: MP3 frame walk, AAC ADTS frame walk, OGG)
+// ---------------------------------------------------------------------------
+function id3v2End(b: Uint8Array): number {
+  // Returns offset just past an ID3v2 tag, or 0 when there is none.
+  if (!startsWith(b, [0x49, 0x44, 0x33]) || b.length < 10) return 0; // "ID3"
+  const size = ((b[6] & 0x7f) << 21) | ((b[7] & 0x7f) << 14) | ((b[8] & 0x7f) << 7) | (b[9] & 0x7f);
+  const footer = (b[5] & 0x10) !== 0 ? 10 : 0;
+  const end = 10 + size + footer;
+  return end <= b.length ? end : -1;
+}
+
+const MP3_BITRATES_V1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+const MP3_BITRATES_V2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+const MP3_RATES: Record<number, number[]> = {
+  3: [44100, 48000, 32000], // MPEG1
+  2: [22050, 24000, 16000], // MPEG2
+  0: [11025, 12000, 8000], // MPEG2.5
+};
+
+function mp3FrameLen(b: Uint8Array, off: number): number {
+  if (off + 4 > b.length) return 0;
+  const h = u32be(b, off);
+  if ((h >>> 21) !== 0x7ff) return 0; // 11-bit sync
+  const version = (h >>> 19) & 0x3;
+  const layer = (h >>> 17) & 0x3;
+  if (version === 1 || layer !== 1) return 0; // reserved version / not Layer III
+  const brIdx = (h >>> 12) & 0xf;
+  const srIdx = (h >>> 10) & 0x3;
+  const padding = (h >>> 9) & 0x1;
+  if (brIdx === 0 || brIdx === 15 || srIdx === 3) return 0;
+  const bitrate = (version === 3 ? MP3_BITRATES_V1 : MP3_BITRATES_V2)[brIdx] * 1000;
+  const rate = MP3_RATES[version][srIdx];
+  const coef = version === 3 ? 144 : 72;
+  return Math.floor((coef * bitrate) / rate) + padding;
+}
+
+function sniffMp3(b: Uint8Array): Sniffed | null {
+  let off = id3v2End(b);
+  if (off < 0) return null;
+  // Walk frames to EOF: every frame must parse and tile the file (a
+  // trailing 128-byte ID3v1 tag is the one allowed remainder).
+  let frames = 0;
+  while (off < b.length) {
+    if (b.length - off === 128 && ascii(b, off, 3) === "TAG") break; // ID3v1
+    const len = mp3FrameLen(b, off);
+    if (len < 4 || off + len > b.length) return null;
+    off += len;
+    frames++;
+    if (frames > 200_000) return null;
+  }
+  if (frames < 2) return null;
+  return { kind: "audio", mime: "audio/mpeg", ext: "mp3", width: null, height: null, durationMs: null };
+}
+
+function sniffAdts(b: Uint8Array): Sniffed | null {
+  let off = id3v2End(b);
+  if (off < 0) return null;
+  let frames = 0;
+  while (off < b.length) {
+    if (off + 7 > b.length) return null;
+    if (b[off] !== 0xff || (b[off + 1] & 0xf6) !== 0xf0) return null; // sync, layer 00
+    const frameLen = ((b[off + 3] & 0x03) << 11) | (b[off + 4] << 3) | (b[off + 5] >> 5);
+    if (frameLen < 7 || off + frameLen > b.length) return null;
+    off += frameLen;
+    frames++;
+    if (frames > 200_000) return null;
+  }
+  if (frames < 3) return null;
+  return { kind: "audio", mime: "audio/aac", ext: "aac", width: null, height: null, durationMs: null };
+}
+
+function sniffOggAudio(b: Uint8Array): Sniffed | null {
+  if (!startsWith(b, [0x4f, 0x67, 0x67, 0x53])) return null; // "OggS"
+  if (b.length < 27 || b[4] !== 0) return null; // stream structure version
+  // First page payload must carry a Vorbis or Opus identification header
+  // (Theora video in OGG is not an accepted voice-note format).
+  const segCount = b[26];
+  let payloadOff = 27 + segCount;
+  if (payloadOff >= b.length) return null;
+  const head = b.subarray(payloadOff, Math.min(b.length, payloadOff + 64));
+  const hasVorbis = head.length >= 7 && head[0] === 0x01 && ascii(head, 1, 6) === "vorbis";
+  const hasOpus = ascii(head, 0, 8) === "OpusHead";
+  if (!hasVorbis && !hasOpus) return null;
+  return { kind: "audio", mime: "audio/ogg", ext: "ogg", width: null, height: null, durationMs: null };
+}
+
 function sniff(b: Uint8Array): Sniffed | null {
-  return sniffJpeg(b) ?? sniffPng(b) ?? sniffGif(b) ?? sniffWebp(b) ?? sniffMp4(b) ?? sniffWebm(b);
+  return (
+    sniffJpeg(b) ?? sniffPng(b) ?? sniffGif(b) ?? sniffWebp(b) ??
+    sniffMp4(b) ?? sniffWebm(b) ?? sniffMp3(b) ?? sniffAdts(b) ?? sniffOggAudio(b)
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -418,7 +544,7 @@ Deno.serve(async (req: Request) => {
   if (!(file instanceof File) || file.size === 0) {
     return fail(400, "no_file", "No file was attached.");
   }
-  if (scope !== "post" && scope !== "community") {
+  if (scope !== "post" && scope !== "community" && scope !== "dm") {
     return fail(400, "bad_scope", "Upload failed — unknown destination.");
   }
   // Hard ceiling before we spend memory sniffing.
@@ -429,10 +555,18 @@ Deno.serve(async (req: Request) => {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const sniffed = sniff(bytes);
   if (!sniffed) {
+    return fail(415, "unsupported", scope === "dm"
+      ? "That file type isn't supported. Use a JPG, PNG, WebP or GIF image, an MP4, MOV or WebM video, or a voice note."
+      : "That file type isn't supported. Use a JPG, PNG, WebP or GIF image, or an MP4, MOV or WebM video.");
+  }
+  if (sniffed.kind === "audio" && scope !== "dm") {
     return fail(415, "unsupported", "That file type isn't supported. Use a JPG, PNG, WebP or GIF image, or an MP4, MOV or WebM video.");
   }
   if (sniffed.kind === "image" && bytes.length >= IMAGE_MAX) {
     return fail(413, "image_too_large", "Images must be under 5 MB.");
+  }
+  if (sniffed.kind === "audio" && bytes.length > AUDIO_MAX) {
+    return fail(413, "audio_too_large", "Voice notes must be 5 MB or smaller.");
   }
   if (sniffed.kind === "video") {
     if (bytes.length > VIDEO_MAX) {
@@ -452,7 +586,7 @@ Deno.serve(async (req: Request) => {
   // last hour via the storage list API (ground truth, no extra table).
   const sinceMs = Date.now() - 3600_000;
   let recentCount = 0;
-  for (const bkt of ["post-images", "reel-media", "community-images", "community-videos"]) {
+  for (const bkt of ["post-images", "reel-media", "community-images", "community-videos", "dm-media"]) {
     const { data: listed } = await admin.storage.from(bkt).list(user.id, { limit: 100 });
     for (const obj of listed ?? []) {
       const t = obj.created_at ? Date.parse(obj.created_at) : NaN;
@@ -464,9 +598,11 @@ Deno.serve(async (req: Request) => {
   }
 
   const bucket =
-    scope === "community"
-      ? sniffed.kind === "image" ? "community-images" : "community-videos"
-      : sniffed.kind === "image" ? "post-images" : "reel-media";
+    scope === "dm"
+      ? "dm-media"
+      : scope === "community"
+        ? sniffed.kind === "image" ? "community-images" : "community-videos"
+        : sniffed.kind === "image" ? "post-images" : "reel-media";
   const path = `${user.id}/${crypto.randomUUID()}.${sniffed.ext}`;
 
   const { error: upErr } = await admin.storage.from(bucket).upload(path, bytes, {
