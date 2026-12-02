@@ -37,7 +37,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#000000" />
+  <meta name="theme-color" content="#050508" />
   <title>OrbitX</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
@@ -140,7 +140,7 @@
       <img src="/orbitx-icon-512.png" alt="OrbitX logo" width="30" height="30" />
       <div>
         <div class="title">ORBIT<span>X</span></div>
-        <div class="subtitle" id="greeting">The full platform — free forever</div>
+        <div class="subtitle" id="greeting">The full platform — free to use</div>
       </div>
     </div>
     <button id="scannerBtn" type="button">Scanner</button>
@@ -222,7 +222,7 @@ function boot() {
   const route = resolveRoute();
   const frame = document.getElementById("appFrame");
   frame.src = route.path;
-  document.getElementById("greeting").textContent = route.name + " — free forever";
+  document.getElementById("greeting").textContent = route.name + " — free to use";
   if (tg) {
     try { tg.ready(); } catch (e) {}
     try { tg.expand(); } catch (e) {}

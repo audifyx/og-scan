@@ -2,17 +2,26 @@
   "id": "/",
   "name": "OrbitX",
   "short_name": "OrbitX",
-  "description": "OrbitX — Trade, Launch, City, DEX, social, and on-chain intel.",
+  "description": "OrbitX is the Solana super-app: DEX trading terminal, token launchpad, rug scanner and on-chain intel, social trading, OrbitX AI, and OrbitX City.",
   "start_url": "/app",
   "scope": "/",
   "display": "standalone",
-  "display_override": ["standalone", "minimal-ui", "window-controls-overlay"],
+  "display_override": [
+    "standalone",
+    "minimal-ui",
+    "window-controls-overlay"
+  ],
   "orientation": "any",
-  "theme_color": "#060606",
-  "background_color": "#060606",
+  "theme_color": "#050508",
+  "background_color": "#050508",
   "lang": "en",
   "dir": "ltr",
-  "categories": ["finance", "games", "entertainment", "social"],
+  "categories": [
+    "finance",
+    "games",
+    "entertainment",
+    "social"
+  ],
   "icons": [
     {
       "src": "/icon-72x72.png",
@@ -82,26 +91,46 @@
       "short_name": "Trade",
       "description": "OrbitX Trade markets and desk",
       "url": "/trade",
-      "icons": [{ "src": "/icon-192x192.png", "sizes": "192x192" }]
+      "icons": [
+        {
+          "src": "/icon-192x192.png",
+          "sizes": "192x192"
+        }
+      ]
     },
     {
       "name": "Portfolio",
       "short_name": "Port",
       "url": "/trade/portfolio",
-      "icons": [{ "src": "/icon-96x96.png", "sizes": "96x96" }]
+      "icons": [
+        {
+          "src": "/icon-96x96.png",
+          "sizes": "96x96"
+        }
+      ]
     },
     {
       "name": "OrbitX City",
       "short_name": "City",
       "description": "Enter the playable OrbitX City world",
       "url": "/Orbitxcity",
-      "icons": [{ "src": "/icon-192x192.png", "sizes": "192x192" }]
+      "icons": [
+        {
+          "src": "/icon-192x192.png",
+          "sizes": "192x192"
+        }
+      ]
     },
     {
       "name": "OrbitX DEX",
       "short_name": "DEX",
       "url": "/ORBITX_DEX",
-      "icons": [{ "src": "/icon-96x96.png", "sizes": "96x96" }]
+      "icons": [
+        {
+          "src": "/icon-96x96.png",
+          "sizes": "96x96"
+        }
+      ]
     }
   ],
   "prefer_related_applications": false

@@ -164,10 +164,10 @@ const OfficialToken = () => {
             </CardHeader>
             <CardContent className="space-y-3">
               <p className="text-sm leading-relaxed text-muted-foreground">
-                <span className="text-foreground font-semibold">OrbitX</span> is the ultimate all-in-one Solana toolkit — tracking, analytics, sniping, social trading, and more — completely <span className="text-primary font-semibold">FREE FOREVER</span>.
+                <span className="text-foreground font-semibold">OrbitX</span> is the ultimate all-in-one Solana toolkit — tracking, analytics, sniping, social trading, and more — <span className="text-primary font-semibold">free to use</span>, with a 0.50% trading fee.
               </p>
               <p className="text-sm leading-relaxed text-muted-foreground">
-                The $ORBITX token powers the ecosystem. Transaction fees fund platform development, community growth, and token buybacks — keeping the platform free while rewarding holders.
+                The $ORBITX token powers the ecosystem. Transaction fees fund platform development, community growth, and token buybacks — keeping the platform free to use while rewarding holders.
               </p>
               <div className="grid grid-cols-2 gap-3 pt-2">
                 {[
@@ -192,10 +192,10 @@ const OfficialToken = () => {
             </CardHeader>
             <CardContent className="space-y-4">
               <p className="text-sm leading-relaxed text-muted-foreground">
-                🚀 <span className="text-foreground font-semibold">We have finally launched OrbitX!</span> Your all-in-one platform for tracking, analyzing, and sniping on the Solana blockchain — completely <span className="text-primary font-semibold">FREE FOREVER</span>. No price tag, ever. 🤑
+                🚀 <span className="text-foreground font-semibold">We have finally launched OrbitX!</span> Your all-in-one platform for tracking, analyzing, and sniping on the Solana blockchain — <span className="text-primary font-semibold">free to use</span>. No subscription, ever — trading carries a 0.50% fee. 🤑
               </p>
               <p className="text-sm leading-relaxed text-muted-foreground">
-                Why free? Because our token powers the platform: it generates fees that let us build more tools, grow the team, and expand the community — without charging you a dime. 💪
+                Why free? Because our token powers the platform: it generates fees that let us build more tools, grow the team, and expand the community — with no subscription — the 0.50% trading fee funds the build. 💪
               </p>
               <p className="text-sm leading-relaxed text-muted-foreground">
                 We're all about better tools for everyone, no subscriptions, no hidden fees, just pure Solana power. ⚡
@@ -273,7 +273,7 @@ const OfficialToken = () => {
             </CardHeader>
             <CardContent className="space-y-4">
               {[
-                { q: "Is OrbitX really free?", a: "Yes! OrbitX is completely free forever. The $ORBITX token funds platform development through transaction fees." },
+                { q: "Is OrbitX really free?", a: "Yes — OrbitX is free to use, with no subscription or paywalls. Trading carries a 0.50% fee (0.45% with a referral code), and $ORBITX token fees fund platform development." },
                 { q: "Is the platform really free?", a: "Yes. Every tool on OrbitX is free to use. We don't believe in paywalls or restricting access to the intelligence you need to trade safely." },
                 { q: "What is the $ORBITX token?", a: "It's the utility token that powers the OrbitX ecosystem. Transaction fees are used to fund development, marketing, and buybacks." },
                 { q: "How do I get started?", a: "Simply create an account, and you'll have instant access to 30+ Solana trading tools, social lobbies, and analytics." },
