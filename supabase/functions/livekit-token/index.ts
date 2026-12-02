@@ -1,8 +1,40 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import { createClient } from "jsr:@supabase/supabase-js@2";
 import { requireUser } from "../_shared/require_user.ts";
 const LIVEKIT_URL = Deno.env.get("LIVEKIT_URL");
 const LIVEKIT_API_KEY = Deno.env.get("LIVEKIT_API_KEY");
 const LIVEKIT_API_SECRET = Deno.env.get("LIVEKIT_API_SECRET");
+const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
+const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") || "";
+const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+
+// Resolve a human display name for call tiles: profiles.display_name,
+// falling back to profiles.username. Fail-soft — token minting must
+// never break because a profile lookup hiccuped.
+async function lookupProfileName(userId: string, req: Request): Promise<string> {
+  try {
+    if (!SUPABASE_URL || !userId) return "";
+    const key = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
+    if (!key) return "";
+    const client = createClient(SUPABASE_URL, key, {
+      auth: { persistSession: false },
+      global: SUPABASE_SERVICE_ROLE_KEY
+        ? undefined
+        : { headers: { Authorization: req.headers.get("Authorization") || "" } },
+    });
+    const { data, error } = await client
+      .from("profiles")
+      .select("display_name, username")
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (error || !data) return "";
+    const display = typeof data.display_name === "string" ? data.display_name.trim() : "";
+    const username = typeof data.username === "string" ? data.username.trim() : "";
+    return display || username;
+  } catch {
+    return "";
+  }
+}
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
@@ -69,7 +101,9 @@ Deno.serve(async (req)=>{
       ? requested.slice(0, 128)
       : user.id;
     const roomName = String(body.roomName || body.room_name || body.room || "").slice(0, 128);
-    const name = String(body.name || body.username || user.email || identity).slice(0, 64);
+    const bodyName = typeof body.name === "string" ? body.name.trim() : "";
+    const profileName = bodyName ? "" : await lookupProfileName(user.id, req);
+    const name = String(bodyName || profileName || body.username || user.email || identity).slice(0, 64);
     if (!roomName) {
       throw new Error("roomName is required");
     }
