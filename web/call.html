@@ -1,0 +1,198 @@
+<!doctype html>
+<!-- orbitx-call-v1 -->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1" />
+    <title>OrbitX Call</title>
+    <meta name="description" content="OrbitX group audio and video calls." />
+    <meta name="theme-color" content="#050508" />
+    <meta name="orbitx-call" content="orbitx-call-v1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <style>
+      :root {
+        --bg: #050508;
+        --surface: #101016;
+        --surface2: #17171f;
+        --text: #ffffff;
+        --muted: #9a9aa8;
+        --gold: #d4af37;
+        --danger: #e5484d;
+        --green: #30a46c;
+        --border: #26262f;
+      }
+      * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+      html, body { height: 100%; }
+      body {
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+      header {
+        padding: calc(env(safe-area-inset-top, 0px) + 14px) 16px 10px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        border-bottom: 1px solid var(--border);
+        background: var(--surface);
+      }
+      header .logo { width: 30px; height: 30px; border-radius: 8px; }
+      header h1 { font-size: 17px; font-weight: 700; letter-spacing: 0.2px; }
+      header .sub { font-size: 12px; color: var(--muted); margin-top: 1px; }
+      header .spacer { flex: 1; }
+      .pill {
+        font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 999px;
+        border: 1px solid var(--border); background: var(--surface2); color: var(--muted);
+        white-space: nowrap;
+      }
+      .pill.live { color: var(--green); border-color: var(--green); }
+      main { flex: 1; position: relative; overflow: hidden; }
+      #grid {
+        position: absolute; inset: 0; padding: 12px;
+        display: grid; gap: 10px; overflow-y: auto; align-content: start;
+        grid-template-columns: 1fr;
+      }
+      #grid.n2 { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
+      #grid.n3, #grid.n4 { grid-template-columns: 1fr 1fr; }
+      #grid.n5, #grid.n6 { grid-template-columns: 1fr 1fr; }
+      #grid.n7plus { grid-template-columns: 1fr 1fr 1fr; }
+      .tile {
+        position: relative; background: var(--surface2); border-radius: 16px;
+        overflow: hidden; border: 2px solid var(--border); min-height: 140px;
+        display: flex; align-items: center; justify-content: center;
+      }
+      .tile.speaking { border-color: var(--gold); box-shadow: 0 0 0 2px rgba(212, 175, 55, 0.35); }
+      .tile video { width: 100%; height: 100%; object-fit: cover; display: block; }
+      .tile .avatar {
+        width: 72px; height: 72px; border-radius: 50%; background: var(--surface);
+        border: 2px solid var(--gold); color: var(--gold);
+        display: flex; align-items: center; justify-content: center;
+        font-size: 28px; font-weight: 700;
+      }
+      .tile .label {
+        position: absolute; left: 8px; bottom: 8px; max-width: calc(100% - 16px);
+        background: var(--surface); color: var(--text); font-size: 12px; font-weight: 600;
+        padding: 4px 9px; border-radius: 999px; border: 1px solid var(--border);
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+      .tile .mic-off {
+        position: absolute; right: 8px; top: 8px; background: var(--danger); color: #fff;
+        font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px;
+      }
+      .state {
+        position: absolute; inset: 0; display: flex; flex-direction: column;
+        align-items: center; justify-content: center; text-align: center;
+        padding: 28px; gap: 12px; background: var(--bg);
+      }
+      .state h2 { font-size: 22px; font-weight: 700; }
+      .state p { color: var(--muted); font-size: 15px; line-height: 1.5; max-width: 340px; }
+      .state .gold { color: var(--gold); }
+      .spinner {
+        width: 44px; height: 44px; border-radius: 50%;
+        border: 4px solid var(--border); border-top-color: var(--gold);
+        animation: spin 0.9s linear infinite;
+      }
+      @keyframes spin { to { transform: rotate(360deg); } }
+      .btn {
+        appearance: none; border: 1px solid var(--border); background: var(--surface2);
+        color: var(--text); font-size: 15px; font-weight: 600; padding: 12px 22px;
+        border-radius: 999px; cursor: pointer;
+      }
+      .btn.gold { background: var(--gold); border-color: var(--gold); color: #050508; }
+      .hidden { display: none !important; }
+      footer {
+        padding: 12px 16px calc(env(safe-area-inset-bottom, 0px) + 16px);
+        background: var(--surface); border-top: 1px solid var(--border);
+      }
+      .controls { display: flex; justify-content: center; gap: 14px; }
+      .ctl {
+        width: 58px; height: 58px; border-radius: 50%; border: 1px solid var(--border);
+        background: var(--surface2); color: var(--text); cursor: pointer;
+        display: flex; flex-direction: column; align-items: center; justify-content: center;
+        gap: 1px; font-size: 9px; font-weight: 700; letter-spacing: 0.4px;
+      }
+      .ctl svg { width: 22px; height: 22px; }
+      .ctl.off { background: var(--danger); border-color: var(--danger); color: #fff; }
+      .ctl.leave { background: var(--danger); border-color: var(--danger); color: #fff; width: 72px; border-radius: 999px; }
+      .ctl:disabled { opacity: 0.4; }
+      #toast {
+        position: absolute; left: 50%; transform: translateX(-50%); bottom: 14px;
+        background: var(--surface); border: 1px solid var(--gold); color: var(--text);
+        font-size: 13px; font-weight: 600; padding: 9px 16px; border-radius: 999px;
+        max-width: calc(100% - 32px); text-align: center; z-index: 5;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <img class="logo" src="/icon-192x192.png" alt="OrbitX" onerror="this.style.display='none'" />
+      <div>
+        <h1>OrbitX Call</h1>
+        <div class="sub" id="roomLabel">Group call</div>
+      </div>
+      <div class="spacer"></div>
+      <div class="pill" id="statusPill">Not connected</div>
+    </header>
+
+    <main>
+      <div id="grid" class="hidden"></div>
+      <div id="toast" class="hidden"></div>
+
+      <div class="state" id="landingState">
+        <h2>Open a call from the <span class="gold">OrbitX app</span></h2>
+        <p>This page joins OrbitX group calls. Start or join a call from a group chat in the OrbitX app and it will open here automatically.</p>
+      </div>
+
+      <div class="state hidden" id="connectingState">
+        <div class="spinner"></div>
+        <h2>Joining call…</h2>
+        <p id="connectingText">Connecting to the room.</p>
+      </div>
+
+      <div class="state hidden" id="errorState">
+        <h2 id="errorTitle">Couldn't join the call</h2>
+        <p id="errorText">Something went wrong while connecting.</p>
+        <button class="btn gold" id="retryBtn">Retry</button>
+      </div>
+
+      <div class="state hidden" id="permState">
+        <h2>Microphone / camera blocked</h2>
+        <p>Your browser blocked access to your microphone or camera. Tap the lock or site-settings icon in the address bar, allow Microphone (and Camera for video), then retry.</p>
+        <button class="btn gold" id="permRetryBtn">Retry</button>
+      </div>
+
+      <div class="state hidden" id="endedState">
+        <h2>Call ended</h2>
+        <p>You left the call. You can close this tab and head back to the OrbitX app.</p>
+        <button class="btn gold" id="rejoinBtn">Rejoin call</button>
+      </div>
+    </main>
+
+    <footer id="controlsBar" class="hidden">
+      <div class="controls">
+        <button class="ctl" id="micBtn" aria-label="Mute or unmute">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+          <span id="micLabel">MUTE</span>
+        </button>
+        <button class="ctl" id="camBtn" aria-label="Camera on or off">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 8-6 4 6 4V8Z"/><rect width="14" height="12" x="2" y="6" rx="2"/></svg>
+          <span id="camLabel">CAMERA</span>
+        </button>
+        <button class="ctl" id="flipBtn" aria-label="Flip camera">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          <span>FLIP</span>
+        </button>
+        <button class="ctl leave" id="leaveBtn" aria-label="Leave call">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 2.6 3.41Z"/><line x1="22" x2="2" y1="2" y2="22"/></svg>
+          <span>LEAVE</span>
+        </button>
+      </div>
+    </footer>
+
+    <script type="module" src="/src/call/main.ts"></script>
+  </body>
+</html>

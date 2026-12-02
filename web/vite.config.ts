@@ -95,10 +95,12 @@ export default defineConfig(({ mode }) => {
   },
   build: {
     rollupOptions: {
-      // Multi-page: static marketing splash (index.html) + the React SPA (app.html).
+      // Multi-page: static marketing splash (index.html) + the React SPA (app.html)
+      // + the standalone web call room (call.html, opened by the mobile app).
       input: {
         main: path.resolve(__dirname, "index.html"),
         app: path.resolve(__dirname, "app.html"),
+        call: path.resolve(__dirname, "call.html"),
       },
     },
   },
