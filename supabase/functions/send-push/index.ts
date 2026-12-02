@@ -1,338 +1,333 @@
-/**
- * send-push — Supabase Edge Function
- *
- * 1. Inserts into `notifications` table (using service role, bypasses RLS)
- * 2. Applies per-category preferences + quiet hours for push delivery
- * 3. Sends rich Web Push to all registered devices for the user
- */
-import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.0";
-import webpush from "npm:web-push@3.6.7";
+// OrbitX Mobile — send-push edge function (fnwr).
+//
+// POST https://fnwrvcrrihkucwomszzk.supabase.co/functions/v1/send-push
+// Auth: verify_jwt = true. Caller must be a signed-in OrbitX user and
+// passes its Supabase session JWT (Authorization: Bearer <jwt>).
+//
+// Purpose: the single server-side fan-out for OrbitX notifications.
+// The app (or the Spaces builder) calls this after an event is created;
+// the function (1) stores the notification row in `notifications` and
+// (2) pushes to every Expo push token the recipient registered in
+// `push_tokens` via the Expo Push API.
+//
+// Request body:
+//   {
+//     "type": "call_invite" | "dm" | "follow" | "space_live"
+//           | "mention" | "reply" | "like" | "repost" | "info",
+//     "recipient_id": "<uuid of the user to notify>",
+//     "title": "…",               // push title (required unless notification_id given)
+//     "body": "…",                // push body  (required unless notification_id given)
+//     "data": { … },              // optional deep-link payload, stored on the row
+//     "notification_id": "<uuid>" // optional: row already inserted by a
+//                                 // SERVER-SIDE caller with the service_role
+//                                 // key — the function then only sends the
+//                                 // push. The mobile app must NOT pre-insert
+//                                 // (RLS forbids inserting rows for other
+//                                 // users); it calls WITHOUT notification_id
+//                                 // and the function inserts the row.
+//   }
+//
+// `data` payload shape (deep link — see src/lib/notifications.ts):
+//   { kind: "call_invite", conversation_id, other_user_id, room, call_kind }
+//   { kind: "dm",          conversation_id, other_user_id }
+//   { kind: "follow",      follower_id }
+//   { kind: "space_live",  space_id, host_id }
+//   { kind: "mention"|"reply", post_id, author_id }
+//   { kind: "like"|"repost", post_id, author_id }
+//   { kind: "info" }
+//
+// Anti-spam: for dm / call_invite the caller must share a
+// dm_conversation with the recipient; for follow the caller must
+// actually follow the recipient (a row in `follows`); for like the
+// caller must be in the post's liked_by and for repost the caller
+// must have a repost/quote row for the post — in both cases the post
+// (data.post_id) must be authored by the recipient. space_live /
+// mention / reply / info are authenticated-caller only — the Spaces
+// host notifies its own followers, and the host id is checked against
+// the caller's id for space_live.
+//
+// Expo Push: messages go to https://exp.host/--/api/v2/push/send.
+// Tokens that Expo reports as DeviceNotRegistered are deleted from
+// push_tokens so dead devices stop being retried.
+//
+// NOTE: Android push delivery needs FCM credentials configured in the
+// Expo project (EAS credentials). As of 2026-11-26 none exist — see
+// src/lib/notifications.ts. Until FCM is set up, Expo accepts the
+// ticket but cannot deliver to a real Android phone; the notification
+// row + in-app centre still work.
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 
-const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
-const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-const VAPID_PUBLIC_KEY = Deno.env.get("VAPID_PUBLIC_KEY")!;
-const VAPID_PRIVATE_KEY = Deno.env.get("VAPID_PRIVATE_KEY")!;
-const VAPID_SUBJECT = Deno.env.get("VAPID_SUBJECT") || "mailto:audifyx@gmail.com";
+const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
 
-webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+const TYPES = new Set([
+  "call_invite",
+  "dm",
+  "follow",
+  "space_live",
+  "mention",
+  "reply",
+  "like",
+  "repost",
+  "info",
+]);
 
-const ALLOWED_ORIGINS = ["https://ogscan.fun", "https://www.ogscan.fun", "https://orbitx.world", "https://www.orbitx.world"];
-function corsFor(origin: string | null) {
-  const o = origin && ALLOWED_ORIGINS.includes(origin) ? origin : "https://ogscan.fun";
-  return {
-    "Access-Control-Allow-Origin": o,
-    "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-    "Vary": "Origin",
-  };
-}
-
-type NotificationPreferenceKey =
-  | "directMessages"
-  | "support"
-  | "spaces"
-  | "priceAlerts"
-  | "whaleAlerts"
-  | "walletActivity"
-  | "communityPosts"
-  | "newFollowers"
-  | "tradeSignals"
-  | "lobbyInvites"
-  | "ourCoin"
-  | "system";
-
-type NotificationAction = {
-  action: string;
-  title: string;
-  url?: string;
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type",
 };
 
-const DEFAULT_NOTIFICATION_PREFERENCES: Record<NotificationPreferenceKey, boolean> = {
-  directMessages: true,
-  support: true,
-  spaces: true,
-  priceAlerts: true,
-  whaleAlerts: true,
-  walletActivity: true,
-  communityPosts: true,
-  newFollowers: true,
-  tradeSignals: true,
-  lobbyInvites: true,
-  ourCoin: true,
-  system: true,
-};
-
-function notificationTypeToPreference(type?: string | null): NotificationPreferenceKey {
-  switch (type) {
-    case "dm":
-      return "directMessages";
-    case "support_ticket":
-    case "support_reply":
-      return "support";
-    case "space_live":
-    case "space_reminder":
-    case "promoted":
-    case "mentioned":
-    case "space_ending":
-    case "reminder":
-      return "spaces";
-    case "price_alert":
-      return "priceAlerts";
-    case "whale_alert":
-      return "whaleAlerts";
-    case "wallet_alert":
-    case "wallet_buy":
-    case "wallet_sell":
-      return "walletActivity";
-    case "community_post":
-      return "communityPosts";
-    case "new_follower":
-      return "newFollowers";
-    case "trade_signal":
-    case "token_callout":
-      return "tradeSignals";
-    case "lobby_invite":
-      return "lobbyInvites";
-    case "our_coin_buy":
-      return "ourCoin";
-    default:
-      return "system";
-  }
+function json(status: number, body: Record<string, unknown>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
 }
 
-function getDefaultTag(type?: string | null) {
-  return `group-${notificationTypeToPreference(type)}`;
+interface PushTokenRow {
+  token: string;
 }
 
-function toMinutes(value?: string | null) {
-  if (!value || !/^\d{2}:\d{2}$/.test(value)) return null;
-  const [hours, minutes] = value.split(":").map(Number);
-  return hours * 60 + minutes;
-}
-
-function isInQuietHours(now: Date, start?: string | null, end?: string | null) {
-  const startMinutes = toMinutes(start);
-  const endMinutes = toMinutes(end);
-
-  if (startMinutes === null || endMinutes === null) return false;
-  if (startMinutes === endMinutes) return false;
-
-  const currentMinutes = now.getHours() * 60 + now.getMinutes();
-
-  if (startMinutes < endMinutes) {
-    return currentMinutes >= startMinutes && currentMinutes < endMinutes;
-  }
-
-  return currentMinutes >= startMinutes || currentMinutes < endMinutes;
-}
-
-function normalizePreferences(value: Record<string, boolean> | null | undefined) {
-  return {
-    ...DEFAULT_NOTIFICATION_PREFERENCES,
-    ...(value || {}),
-  };
-}
-
-function buildActions(type?: string | null, url?: string | null, actions?: NotificationAction[]) {
-  if (Array.isArray(actions) && actions.length > 0) return actions.slice(0, 2);
-
-  const primaryUrl = url || "/app";
-
-  if (type === "dm") {
-    return [
-      { action: "open_dm", title: "Open chat", url: primaryUrl },
-      { action: "view_inbox", title: "Inbox", url: "/messages" },
-    ];
-  }
-
-  if (type === "support_ticket" || type === "support_reply") {
-    return [
-      { action: "open_support", title: "Open ticket", url: primaryUrl },
-      { action: "view_support", title: "Support", url: "/support" },
-    ];
-  }
-
-  if (type === "space_live") {
-    return [
-      { action: "join_space", title: "Join live", url: primaryUrl },
-      { action: "view_spaces", title: "Spaces", url: "/spaces" },
-    ];
-  }
-
-  return [{ action: "open_app", title: "Open", url: primaryUrl }];
-}
-
-serve(async (req) => {
-  const corsHeaders = corsFor(req.headers.get("origin"));
+Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
   }
-
-  // Require service-role or valid JWT — prevents unauthenticated push spam
-  const authHeader = req.headers.get("authorization");
-  if (!authHeader) {
-    return new Response(JSON.stringify({ error: "Unauthorized" }), {
-      status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+  if (req.method !== "POST") {
+    return json(405, { ok: false, error: "POST only" });
   }
 
+  const supabaseUrl = Deno.env.get("SUPABASE_URL");
+  const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!supabaseUrl || !serviceKey) {
+    return json(500, { ok: false, error: "server_misconfigured" });
+  }
+  const admin = createClient(supabaseUrl, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+
+  // Caller identity comes from the verified JWT (verify_jwt = true on
+  // this function, so the gateway already rejected bad tokens).
+  const authHeader = req.headers.get("Authorization") ?? "";
+  const jwt = authHeader.replace(/^Bearer\s+/i, "");
+  const { data: callerData, error: callerError } = await admin.auth.getUser(jwt);
+  const callerId = callerData?.user?.id ?? null;
+  if (callerError || !callerId) {
+    return json(401, { ok: false, error: "sign_in_required" });
+  }
+
+  let body: Record<string, unknown>;
   try {
-    const {
-      userId,
-      type,
-      title,
-      body,
-      url,
-      tag,
-      data,
-      image,
-      actions,
-      requireInteraction,
-      renotify,
-    } = await req.json();
+    body = (await req.json()) as Record<string, unknown>;
+  } catch {
+    return json(400, { ok: false, error: "invalid_json" });
+  }
 
-    if (!userId || !title) {
-      return new Response(JSON.stringify({ error: "userId and title required" }), {
-        status: 400,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
+  const type = typeof body.type === "string" ? body.type : "";
+  const recipientId = typeof body.recipient_id === "string" ? body.recipient_id : "";
+  const notificationId =
+    typeof body.notification_id === "string" ? body.notification_id : null;
+  const data =
+    body.data && typeof body.data === "object"
+      ? (body.data as Record<string, unknown>)
+      : {};
 
-    const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
+  if (!TYPES.has(type)) {
+    return json(400, { ok: false, error: "unknown_type" });
+  }
+  if (!recipientId) {
+    return json(400, { ok: false, error: "recipient_id_required" });
+  }
+  if (recipientId === callerId) {
+    return json(400, { ok: false, error: "cannot_notify_self" });
+  }
 
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("notification_preferences, quiet_hours_start, quiet_hours_end")
-      .eq("user_id", userId)
+  // --- Anti-spam checks -------------------------------------------
+  if (type === "dm" || type === "call_invite") {
+    // Caller and recipient must share a DM conversation.
+    const [a, b] = callerId < recipientId ? [callerId, recipientId] : [recipientId, callerId];
+    const { data: conv, error } = await admin
+      .from("dm_conversations")
+      .select("id")
+      .eq("user_a", a)
+      .eq("user_b", b)
       .maybeSingle();
-
-    const preferenceKey = notificationTypeToPreference(type);
-    const notificationPreferences = normalizePreferences(profile?.notification_preferences as Record<string, boolean> | null | undefined);
-    const quietHoursActive = isInQuietHours(new Date(), profile?.quiet_hours_start, profile?.quiet_hours_end);
-    const preferenceEnabled = notificationPreferences[preferenceKey] !== false;
-
-    const notificationData = {
-      ...(data || {}),
-      url: url || "/app",
-      image: image || null,
-      actions: buildActions(type, url, actions),
-      preferenceKey,
-    };
-
-    const { error: dbErr } = await supabase.from("notifications").insert({
-      user_id: userId,
-      type: type || "general",
-      title,
-      message: body || "",
-      body: body || "",
-      data: notificationData,
-      is_read: false,
-      read: false,
-    });
-    if (dbErr) console.error("Notification insert failed:", dbErr);
-
-    const { count: unreadCount } = await supabase
-      .from("notifications")
-      .select("id", { count: "exact", head: true })
-      .eq("user_id", userId)
-      .eq("is_read", false);
-
-    if (!preferenceEnabled) {
-      return new Response(JSON.stringify({
-        db: !dbErr,
-        sent: 0,
-        reason: "preference_disabled",
-        category: preferenceKey,
-        unread: unreadCount || 0,
-      }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+    if (error || !conv) {
+      return json(403, { ok: false, error: "no_shared_conversation" });
     }
-
-    if (quietHoursActive) {
-      return new Response(JSON.stringify({
-        db: !dbErr,
-        sent: 0,
-        reason: "quiet_hours",
-        category: preferenceKey,
-        unread: unreadCount || 0,
-      }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+  } else if (type === "follow") {
+    const { data: rel, error } = await admin
+      .from("follows")
+      .select("follower_id")
+      .eq("follower_id", callerId)
+      .eq("followee_id", recipientId)
+      .maybeSingle();
+    if (error || !rel) {
+      return json(403, { ok: false, error: "not_following" });
     }
-
-    const { data: tokens, error: tokErr } = await supabase
-      .from("push_tokens")
-      .select("id, token")
-      .eq("user_id", userId)
-      .eq("platform", "web")
-      .is("disabled_at", null);
-
-    if (tokErr) {
-      console.error("Failed to fetch tokens:", tokErr);
-      return new Response(JSON.stringify({ db: !dbErr, sent: 0, error: "token_fetch_failed" }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+  } else if (type === "space_live") {
+    // Only the host may announce their own space going live.
+    const hostId = typeof data.host_id === "string" ? data.host_id : "";
+    if (hostId && hostId !== callerId) {
+      return json(403, { ok: false, error: "not_space_host" });
     }
-
-    if (!tokens || tokens.length === 0) {
-      return new Response(JSON.stringify({ db: !dbErr, sent: 0, reason: "no_tokens", unread: unreadCount || 0 }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+  } else if (type === "like" || type === "repost") {
+    // The caller must have actually liked / reposted (or quoted) a post
+    // authored by the recipient — data.post_id names that post. This
+    // stops like/repost notification spam the same way `follow` is
+    // guarded by a real follows row.
+    const postId = typeof data.post_id === "string" ? data.post_id : "";
+    if (!postId) {
+      return json(400, { ok: false, error: "post_id_required" });
     }
-
-    const payload = JSON.stringify({
-      title: title || "OG Scan",
-      body: body || "",
-      icon: "/icon-192x192.png",
-      badge: "/favicon.png",
-      image: image || undefined,
-      url: url || "/app",
-      tag: tag || getDefaultTag(type),
-      group: preferenceKey,
-      badgeCount: unreadCount || 0,
-      renotify: typeof renotify === "boolean" ? renotify : false,
-      requireInteraction: Boolean(requireInteraction),
-      actions: buildActions(type, url, actions),
-      data: notificationData,
-    });
-
-    let sent = 0;
-    const staleIds: string[] = [];
-
-    for (const row of tokens) {
-      try {
-        const subscription = JSON.parse(row.token);
-        await webpush.sendNotification(subscription, payload);
-        sent++;
-      } catch (err: any) {
-        if (err.statusCode === 404 || err.statusCode === 410) {
-          staleIds.push(row.id);
-        } else {
-          console.error(`Push failed for token ${row.id}:`, err.message || err);
-        }
+    const { data: post, error: postError } = await admin
+      .from("social_messages")
+      .select("id,user_id,liked_by")
+      .eq("id", postId)
+      .maybeSingle();
+    if (postError || !post) {
+      return json(404, { ok: false, error: "post_not_found" });
+    }
+    if (post.user_id !== recipientId) {
+      return json(403, { ok: false, error: "not_post_author" });
+    }
+    if (type === "like") {
+      const likedBy = Array.isArray(post.liked_by) ? (post.liked_by as string[]) : [];
+      if (!likedBy.includes(callerId)) {
+        return json(403, { ok: false, error: "not_liked" });
+      }
+    } else {
+      const { data: share, error: shareError } = await admin
+        .from("social_messages")
+        .select("id")
+        .eq("user_id", callerId)
+        .or(`repost_of.eq.${postId},quoted_post_id.eq.${postId}`)
+        .limit(1)
+        .maybeSingle();
+      if (shareError || !share) {
+        return json(403, { ok: false, error: "not_reposted" });
       }
     }
+  }
 
-    if (staleIds.length > 0) {
-      await supabase.from("push_tokens").update({ disabled_at: new Date().toISOString() }).in("id", staleIds);
+  // --- Notification row -------------------------------------------
+  let row: {
+    id: string;
+    title: string | null;
+    message: string | null;
+    type: string;
+    data: Record<string, unknown>;
+  } | null = null;
+
+  if (notificationId) {
+    const { data: existing, error } = await admin
+      .from("notifications")
+      .select("id,title,message,type,data")
+      .eq("id", notificationId)
+      .eq("user_id", recipientId)
+      .maybeSingle();
+    if (error || !existing) {
+      return json(404, { ok: false, error: "notification_not_found" });
     }
+    row = existing as typeof row;
+  } else {
+    const title = typeof body.title === "string" ? body.title.trim() : "";
+    const message = typeof body.body === "string" ? body.body.trim() : "";
+    if (!title || !message) {
+      return json(400, { ok: false, error: "title_and_body_required" });
+    }
+    const { data: inserted, error } = await admin
+      .from("notifications")
+      .insert({
+        user_id: recipientId,
+        type,
+        title,
+        message,
+        data: { ...data, kind: data.kind ?? type },
+      })
+      .select("id,title,message,type,data")
+      .single();
+    if (error || !inserted) {
+      return json(500, { ok: false, error: "notification_insert_failed", detail: error?.message });
+    }
+    row = inserted as typeof row;
+  }
 
-    return new Response(JSON.stringify({
-      db: !dbErr,
-      sent,
-      total: tokens.length,
-      stale: staleIds.length,
-      category: preferenceKey,
-      unread: unreadCount || 0,
-    }), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
+  if (!row) {
+    return json(500, { ok: false, error: "notification_unavailable" });
+  }
+
+  // --- Push fan-out -------------------------------------------------
+  const { data: tokenRows, error: tokenError } = await admin
+    .from("push_tokens")
+    .select("token")
+    .eq("user_id", recipientId);
+  if (tokenError) {
+    return json(500, { ok: false, error: "push_token_lookup_failed" });
+  }
+  const tokens = ((tokenRows ?? []) as PushTokenRow[])
+    .map((r) => r.token)
+    .filter((t) => typeof t === "string" && t.startsWith("ExponentPushToken["));
+
+  // Row is stored even when the recipient has no device registered —
+  // the in-app centre still shows it.
+  if (tokens.length === 0) {
+    return json(200, { ok: true, notification_id: row.id, pushed: 0, reason: "no_push_tokens" });
+  }
+
+  const isCall = type === "call_invite";
+  const messages = tokens.map((to) => ({
+    to,
+    title: row!.title ?? "OrbitX",
+    body: row!.message ?? "",
+    data: { ...row!.data, notification_id: row!.id, type: row!.type },
+    sound: "default",
+    priority: isCall ? "high" : "default",
+    // Android: calls get their own channel so they can be loud.
+    channelId: isCall ? "calls" : "default",
+  }));
+
+  let expoRes: Response;
+  try {
+    expoRes = await fetch(EXPO_PUSH_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(messages),
     });
-  } catch (err) {
-    console.error("send-push error:", err);
-    return new Response(JSON.stringify({ error: String(err) }), {
-      status: 500,
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
+  } catch (e) {
+    return json(200, {
+      ok: true,
+      notification_id: row.id,
+      pushed: 0,
+      reason: "expo_unreachable",
+      detail: String(e),
     });
   }
+
+  const expoBody = (await expoRes.json().catch(() => ({}))) as {
+    data?: Array<{ status: string; message?: string; details?: { error?: string } }>;
+    errors?: unknown;
+  };
+  const tickets = Array.isArray(expoBody.data) ? expoBody.data : [];
+  let pushed = 0;
+  const deadTokens: string[] = [];
+  tickets.forEach((t, i) => {
+    if (t.status === "ok") {
+      pushed += 1;
+    } else if (t.details?.error === "DeviceNotRegistered") {
+      deadTokens.push(tokens[i]);
+    }
+  });
+  // Prune dead tokens so they are not retried forever.
+  if (deadTokens.length > 0) {
+    await admin.from("push_tokens").delete().in("token", deadTokens);
+  }
+
+  return json(200, {
+    ok: true,
+    notification_id: row.id,
+    pushed,
+    tickets: tickets.length,
+    pruned_dead_tokens: deadTokens.length,
+    expo_errors: expoBody.errors ?? null,
+  });
 });
