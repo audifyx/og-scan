@@ -16,9 +16,9 @@ const isSig = (s) => /^[1-9A-HJ-NP-Za-km-z]{43,128}$/.test(s || "");
 const isPosNum = (n) => Number.isFinite(Number(n)) && Number(n) > 0;
 const isNonNegNum = (n) => Number.isFinite(Number(n)) && Number(n) >= 0;
 
-const VOLUME_CACHE_KEY = "trades/volume-v1.json";
+const VOLUME_CACHE_KEY = "trades/volume-v2.json";
 const VOLUME_TTL_MS = 5 * 60 * 1000;
-const PNL_CACHE_KEY = "trades/pnl-v1.json";
+const PNL_CACHE_KEY = "trades/pnl-v2.json";
 const PNL_TTL_MS = 5 * 60 * 1000;
 const PNL_PAGE = 1000;
 const PNL_MAX_ROWS = 10000;
@@ -72,6 +72,10 @@ export function rankVolume(rows, limit = 50) {
       trade_count_30d: Number(r.trade_count_30d) || 0,
       volume_usd_all: Number(r.volume_usd_all) || 0,
       trade_count_all: Number(r.trade_count_all) || 0,
+      volume_usd_24h: Number(r.volume_usd_24h) || 0,
+      trade_count_24h: Number(r.trade_count_24h) || 0,
+      volume_usd_7d: Number(r.volume_usd_7d) || 0,
+      trade_count_7d: Number(r.trade_count_7d) || 0,
       last_trade_at: r.last_trade_at || null,
     }))
     .sort((a, b) => b.volume_usd_30d - a.volume_usd_30d || b.volume_usd_all - a.volume_usd_all)
@@ -92,6 +96,8 @@ export function rankVolume(rows, limit = 50) {
  */
 export function computeRealizedPnl(trades, nowMs = Date.now()) {
   const since30d = nowMs - 30 * 24 * 60 * 60 * 1000;
+  const since7d = nowMs - 7 * 24 * 60 * 60 * 1000;
+  const since24h = nowMs - 24 * 60 * 60 * 1000;
   const byWallet = new Map();
   const sorted = [...(trades || [])].sort(
     (a, b) => new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime()
@@ -106,6 +112,8 @@ export function computeRealizedPnl(trades, nowMs = Date.now()) {
         positions: new Map(), // mint -> { qty, costUsd }
         realized_pnl_usd: 0,
         realized_pnl_30d_usd: 0,
+        realized_pnl_7d_usd: 0,
+        realized_pnl_24h_usd: 0,
         closed_trades: 0,
         wins: 0,
         sells_unmatched: 0,
@@ -139,6 +147,8 @@ export function computeRealizedPnl(trades, nowMs = Date.now()) {
       w.realized_pnl_usd += pnl;
       const at = new Date(t.created_at || 0).getTime();
       if (at >= since30d) w.realized_pnl_30d_usd += pnl;
+      if (at >= since7d) w.realized_pnl_7d_usd += pnl;
+      if (at >= since24h) w.realized_pnl_24h_usd += pnl;
       w.closed_trades += 1;
       if (pnl > 0) w.wins += 1;
       if (matched < qty) w.sells_unmatched += 1;
@@ -151,6 +161,8 @@ export function computeRealizedPnl(trades, nowMs = Date.now()) {
       wallet_address: w.wallet_address,
       realized_pnl_usd: round2(w.realized_pnl_usd),
       realized_pnl_30d_usd: round2(w.realized_pnl_30d_usd),
+      realized_pnl_7d_usd: round2(w.realized_pnl_7d_usd),
+      realized_pnl_24h_usd: round2(w.realized_pnl_24h_usd),
       closed_trades: w.closed_trades,
       wins: w.wins,
       win_rate: w.closed_trades > 0 ? Math.round((w.wins / w.closed_trades) * 1000) / 1000 : null,
