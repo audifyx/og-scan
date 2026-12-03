@@ -60,6 +60,9 @@ export default async function handler(req, res) {
     });
     return send(res, 200, { ok: true, count: out.length, rows: out });
   } catch (e) {
-    return send(res, 200, { ok: true, rows: [], error: String(e?.message || e) });
+    // Honest failure (FIX-B 2026-12-03): a DB outage must not render as
+    // "no launches yet" in clients — ok:false + 502 so the app shows its
+    // real error/retry state. An empty feed is ok:true with rows: [].
+    return send(res, 502, { ok: false, rows: [], error: String(e?.message || e) });
   }
 }

@@ -18,6 +18,10 @@ const isNonNegNum = (n) => Number.isFinite(Number(n)) && Number(n) >= 0;
 
 const VOLUME_CACHE_KEY = "trades/volume-v1.json";
 const VOLUME_TTL_MS = 5 * 60 * 1000;
+const PNL_CACHE_KEY = "trades/pnl-v1.json";
+const PNL_TTL_MS = 5 * 60 * 1000;
+const PNL_PAGE = 1000;
+const PNL_MAX_ROWS = 10000;
 
 /** Pure: validate a record-trade payload. Exported for tests. */
 export function validateTrade(b) {
@@ -73,6 +77,89 @@ export function rankVolume(rows, limit = 50) {
     .sort((a, b) => b.volume_usd_30d - a.volume_usd_30d || b.volume_usd_all - a.volume_usd_all)
     .slice(0, limit)
     .map((e, i) => ({ ...e, rank: i + 1 }));
+}
+
+/**
+ * Pure: realized PnL per wallet from the recorded trade ledger.
+ * Average-cost accounting per (wallet, mint), oldest trade first:
+ * buys add quantity + cost (usd_amount + fee_usd); sells realize
+ * (proceeds share - average cost of the matched quantity). A sell
+ * with no recorded buys behind it (position opened before recording
+ * or outside the app) cannot be priced honestly — its unmatched
+ * quantity is excluded from PnL and counted in sells_unmatched.
+ * Wallets with zero matched sells are omitted entirely (never 0/0
+ * placeholders). Exported for tests.
+ */
+export function computeRealizedPnl(trades, nowMs = Date.now()) {
+  const since30d = nowMs - 30 * 24 * 60 * 60 * 1000;
+  const byWallet = new Map();
+  const sorted = [...(trades || [])].sort(
+    (a, b) => new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime()
+  );
+  for (const t of sorted) {
+    const wallet = t.wallet_address;
+    if (!wallet) continue;
+    let w = byWallet.get(wallet);
+    if (!w) {
+      w = {
+        wallet_address: wallet,
+        positions: new Map(), // mint -> { qty, costUsd }
+        realized_pnl_usd: 0,
+        realized_pnl_30d_usd: 0,
+        closed_trades: 0,
+        wins: 0,
+        sells_unmatched: 0,
+        volume_usd_all: 0,
+        trade_count_all: 0,
+        last_trade_at: null,
+      };
+      byWallet.set(wallet, w);
+    }
+    const qty = Number(t.token_amount) || 0;
+    const usd = Number(t.usd_amount) || 0;
+    const fee = Number(t.fee_usd) || 0;
+    w.volume_usd_all += usd;
+    w.trade_count_all += 1;
+    if (t.created_at && (!w.last_trade_at || t.created_at > w.last_trade_at)) w.last_trade_at = t.created_at;
+    if (qty <= 0) continue;
+    let pos = w.positions.get(t.mint);
+    if (!pos) { pos = { qty: 0, costUsd: 0 }; w.positions.set(t.mint, pos); }
+    if (t.side === "buy") {
+      pos.qty += qty;
+      pos.costUsd += usd + fee;
+    } else if (t.side === "sell") {
+      const matched = Math.min(pos.qty, qty);
+      if (matched <= 0) { w.sells_unmatched += 1; continue; }
+      const avgCost = pos.costUsd / pos.qty;
+      const proceeds = (usd - fee) * (matched / qty);
+      const pnl = proceeds - avgCost * matched;
+      pos.costUsd -= avgCost * matched;
+      pos.qty -= matched;
+      if (pos.qty <= 1e-12) { pos.qty = 0; pos.costUsd = 0; }
+      w.realized_pnl_usd += pnl;
+      const at = new Date(t.created_at || 0).getTime();
+      if (at >= since30d) w.realized_pnl_30d_usd += pnl;
+      w.closed_trades += 1;
+      if (pnl > 0) w.wins += 1;
+      if (matched < qty) w.sells_unmatched += 1;
+    }
+  }
+  const round2 = (n) => Math.round(n * 100) / 100;
+  return [...byWallet.values()]
+    .filter((w) => w.closed_trades > 0)
+    .map((w) => ({
+      wallet_address: w.wallet_address,
+      realized_pnl_usd: round2(w.realized_pnl_usd),
+      realized_pnl_30d_usd: round2(w.realized_pnl_30d_usd),
+      closed_trades: w.closed_trades,
+      wins: w.wins,
+      win_rate: w.closed_trades > 0 ? Math.round((w.wins / w.closed_trades) * 1000) / 1000 : null,
+      sells_unmatched: w.sells_unmatched,
+      volume_usd_all: round2(w.volume_usd_all),
+      trade_count_all: w.trade_count_all,
+      last_trade_at: w.last_trade_at,
+    }))
+    .sort((a, b) => b.realized_pnl_usd - a.realized_pnl_usd);
 }
 
 async function verifySupabaseUser(req) {
@@ -173,6 +260,60 @@ async function handleMine(req, res) {
   }
 }
 
+async function handlePnl(res) {
+  const cached = await kvGet(PNL_CACHE_KEY).catch(() => null);
+  if (cached && Date.now() - (cached.at || 0) < PNL_TTL_MS) {
+    cache(res, 60, 300);
+    return send(res, 200, { ...cached, cached: true });
+  }
+  try {
+    // Full recorded ledger, oldest first (PostgREST pages at 1000).
+    const trades = [];
+    for (let offset = 0; offset < PNL_MAX_ROWS; offset += PNL_PAGE) {
+      const page = await dbSelect(
+        "user_trades",
+        `select=wallet_address,mint,side,token_amount,usd_amount,fee_usd,created_at&order=created_at.asc&limit=${PNL_PAGE}&offset=${offset}`
+      );
+      trades.push(...page);
+      if (page.length < PNL_PAGE) break;
+    }
+    const pnlRows = computeRealizedPnl(trades);
+    // Attach public profile identity where the wallet is linked.
+    let profiles = [];
+    try {
+      profiles = await dbSelect(
+        "profiles",
+        "select=user_id,username,display_name,avatar_url,wallet_address&wallet_address=not.is.null&limit=1000"
+      );
+    } catch {}
+    const byWallet = new Map(profiles.map((p) => [p.wallet_address, p]));
+    const entries = pnlRows.slice(0, 50).map((e, i) => {
+      const p = byWallet.get(e.wallet_address) || {};
+      return {
+        ...e,
+        user_id: p.user_id || null,
+        username: p.username || null,
+        display_name: p.display_name || null,
+        avatar_url: p.avatar_url || null,
+        rank: i + 1,
+      };
+    });
+    const payload = {
+      ok: true,
+      at: Date.now(),
+      method: "average-cost realized PnL from recorded in-app trades; sells without recorded buys are excluded",
+      ledger_trades: trades.length,
+      count: entries.length,
+      entries,
+    };
+    await kvPut(PNL_CACHE_KEY, payload).catch(() => {});
+    cache(res, 60, 300);
+    return send(res, 200, payload);
+  } catch (e) {
+    return send(res, 200, { ok: false, error: String(e?.message || e) });
+  }
+}
+
 export default async function handler(req, res) {
   const url = new URL(req.url, "http://x");
   if (req.method === "POST") return handleRecord(req, res);
@@ -180,6 +321,7 @@ export default async function handler(req, res) {
   const wallet = (url.searchParams.get("wallet") || "").trim();
   if (url.searchParams.get("mine") === "1") return handleMine(req, res);
   if (wallet) return handleWalletTrades(res, wallet);
+  if (url.searchParams.get("board") === "pnl") return handlePnl(res);
   // Default: the volume leaderboard (30d ranked, all-time alongside).
   return handleVolume(res);
 }

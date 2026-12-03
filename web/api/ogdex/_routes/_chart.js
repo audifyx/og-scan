@@ -25,8 +25,34 @@ const TF = {
 
 async function gt(path) {
   const r = await fetch(`${GT}${path}`, { headers: { Accept: "application/json;version=20230302" } });
-  if (!r.ok) throw new Error(`geckoterminal ${r.status}`);
+  if (!r.ok) {
+    const err = new Error(`geckoterminal ${r.status}`);
+    err.status = r.status;
+    const ra = Number(r.headers.get("retry-after"));
+    if (Number.isFinite(ra) && ra > 0) err.retryAfterSec = Math.min(ra, 300);
+    throw err;
+  }
   return r.json();
+}
+
+// Stale-serve cache (FIX-B 2026-12-03): GeckoTerminal rate-limits
+// (429) under load; the last good candle payload per pool+interval is
+// served with stale:true instead of blanking every sparkline and
+// indicator. Entries are usable for 1h; the response carries the age
+// so clients can label it.
+const CANDLE_CACHE = new Map(); // `${net}:${pool}:${interval}:${limit}` -> { payload, at }
+const CANDLE_STALE_MAX_MS = 60 * 60 * 1000;
+function candleCacheGet(key) {
+  const hit = CANDLE_CACHE.get(key);
+  if (hit && Date.now() - hit.at < CANDLE_STALE_MAX_MS) return hit;
+  return null;
+}
+function candleCacheSet(key, payload) {
+  CANDLE_CACHE.set(key, { payload, at: Date.now() });
+  if (CANDLE_CACHE.size > 2000) {
+    const first = CANDLE_CACHE.keys().next().value;
+    CANDLE_CACHE.delete(first);
+  }
 }
 
 // In-memory pool resolution cache: pool addresses rarely change, and every
@@ -79,7 +105,23 @@ export default async function handler(req, res) {
     }
 
     // 2. Fetch OHLCV for that pool.
-    const ohlc = await gt(`/networks/${net}/pools/${pool}/ohlcv/${tf.timeframe}?aggregate=${tf.aggregate}&limit=${limit}&currency=usd`);
+    const cacheKey = `${net}:${pool}:${interval}:${limit}`;
+    let ohlc;
+    try {
+      ohlc = await gt(`/networks/${net}/pools/${pool}/ohlcv/${tf.timeframe}?aggregate=${tf.aggregate}&limit=${limit}&currency=usd`);
+    } catch (e) {
+      const stale = candleCacheGet(cacheKey);
+      if (stale) {
+        res.setHeader("Retry-After", String(e?.retryAfterSec || 60));
+        return send(res, 200, {
+          ...stale.payload,
+          stale: true,
+          staleAgeSec: Math.round((Date.now() - stale.at) / 1000),
+          note: `geckoterminal ${e?.status || "error"} — serving last good candles`,
+        });
+      }
+      throw e;
+    }
     const list = ohlc?.data?.attributes?.ohlcv_list || [];
     // GeckoTerminal returns newest-first; lightweight-charts wants ascending unique times.
     const candles = list
@@ -87,15 +129,38 @@ export default async function handler(req, res) {
       .filter((c) => Number.isFinite(c.time) && Number.isFinite(c.close))
       .sort((a, b) => a.time - b.time);
 
-    return send(res, 200, {
+    const payload = {
       ok: true,
       pool,
       poolName: poolMeta?.attributes?.name || null,
       dex: poolMeta?.relationships?.dex?.data?.id || null,
       interval,
       candles,
-    });
+    };
+    if (candles.length) {
+      candleCacheSet(cacheKey, payload);
+      // Mint-keyed copy too: if pool resolution itself 429s next time,
+      // the outer catch can still stale-serve without knowing the pool.
+      if (mint) candleCacheSet(`${net}:mint:${mint}:${interval}:${limit}`, payload);
+    }
+    return send(res, 200, payload);
   } catch (e) {
-    return send(res, 200, { ok: false, error: String(e?.message || e), candles: [] });
+    if (mint) {
+      const stale = candleCacheGet(`${net}:mint:${mint}:${interval}:${limit}`);
+      if (stale) {
+        res.setHeader("Retry-After", String(e?.retryAfterSec || 60));
+        return send(res, 200, {
+          ...stale.payload,
+          stale: true,
+          staleAgeSec: Math.round((Date.now() - stale.at) / 1000),
+          note: `geckoterminal ${e?.status || "error"} — serving last good candles`,
+        });
+      }
+    }
+    // No stale copy to serve: honest error + Retry-After so clients
+    // back off instead of hammering a throttled upstream.
+    const retryAfterSec = e?.retryAfterSec || (e?.status === 429 ? 60 : null);
+    if (retryAfterSec) res.setHeader("Retry-After", String(retryAfterSec));
+    return send(res, 200, { ok: false, error: String(e?.message || e), candles: [], ...(retryAfterSec ? { retryAfterSec } : {}) });
   }
 }

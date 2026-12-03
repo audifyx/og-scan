@@ -2,6 +2,7 @@
 // to answer the #1 trader question: "Can I actually SELL this?" plus an estimate
 // of the round-trip cost (tax + price impact). No API key, no custody.
 import { jup, send, cache } from "../_lib.js";
+import { computeLpBurn } from "../_lp.js";
 
 const SOL = "So11111111111111111111111111111111111111112";
 const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
@@ -31,6 +32,8 @@ export default async function handler(req, res) {
 
   try {
     const TEST_SOL = 100_000_000; // 0.1 SOL probe
+    // LP burn runs alongside the quotes; it never blocks the verdict.
+    const lpPromise = computeLpBurn(mint).catch(() => null);
     const buyQ = await quote(SOL, mint, TEST_SOL);
     const canBuy = !!buyQ;
     let canSell = false, roundTripLossPct = null, sellImpact = null, buyImpact = null;
@@ -61,6 +64,7 @@ export default async function handler(req, res) {
           verdict: deep ? "Bonding curve" : "Thin liquidity",
           tone: deep ? "good" : "warn",
           note: `Trades on the pump.fun bonding curve (~$${Math.round(liq).toLocaleString()} liquidity), routed via PumpPortal. Jupiter has no swap route until it migrates to a DEX.`,
+          lp: await lpPromise,
         });
       }
     }
@@ -78,6 +82,7 @@ export default async function handler(req, res) {
       roundTripLossPct: roundTripLossPct != null ? Math.max(0, roundTripLossPct) : null,
       buyImpactPct: buyImpact, sellImpactPct: sellImpact,
       verdict, tone, note,
+      lp: await lpPromise,
     });
   } catch (e) {
     return send(res, 200, { ok: false, mint, error: String(e?.message || e) });
