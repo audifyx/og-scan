@@ -147,8 +147,23 @@ async function computeLpBurnUncached(mint) {
   const decimals = Number(parsed?.decimals);
   const supplyRaw = Number(parsed?.supply);
   const supply = Number.isFinite(supplyRaw) && Number.isFinite(decimals) ? supplyRaw / 10 ** decimals : NaN;
-  if (!Number.isFinite(supply) || supply <= 0) {
-    return { ...base, ...mp, lpMint: decoded.lpMint, note: "LP mint supply is zero or unreadable." };
+  if (!Number.isFinite(supply)) {
+    return { ...base, ...mp, lpMint: decoded.lpMint, note: "LP mint supply could not be read on-chain." };
+  }
+  if (supply === 0) {
+    // A live pool whose LP mint supply is 0: every LP token ever
+    // minted was destroyed (burn instruction). No LP exists that
+    // anyone could use to pull liquidity — effectively 100% burned.
+    return {
+      lpMint: decoded.lpMint,
+      lpBurnedPct: 100,
+      lpLargestAccountPct: 0,
+      pool: mp.pool,
+      dexId: mp.dexId,
+      liquidityUsd: mp.liquidityUsd,
+      method: "supply-zero",
+      note: "LP mint supply is 0 — every LP token was burned, so no LP exists that could pull this liquidity.",
+    };
   }
 
   const [burnedRes, largestRes] = await Promise.all([
