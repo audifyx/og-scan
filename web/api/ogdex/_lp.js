@@ -166,24 +166,42 @@ async function computeLpBurnUncached(mint) {
     };
   }
 
-  const [burnedRes, largestRes] = await Promise.all([
-    resilientRpc("getTokenAccountsByOwner", [INCINERATOR, { mint: decoded.lpMint }, { encoding: "jsonParsed" }]),
-    resilientRpc("getTokenLargestAccounts", [decoded.lpMint]),
-  ]);
-  // A failed RPC read must stay null — never a fabricated 0%.
+  // Burned = incinerator's LP balance. Read via ATA derivation +
+  // getMultipleAccounts (getAccountInfo-class reads work on every RPC
+  // path; indexed getTokenAccountsByOwner/getTokenLargestAccounts fail
+  // from this server — verified live 2026-12-03 on WIF). A missing ATA
+  // is a genuine 0; a failed read stays null, never a fabricated 0%.
   let burned = null;
-  if (burnedRes && Array.isArray(burnedRes.value)) {
-    burned = 0;
-    for (const a of burnedRes.value) {
-      burned += Number(a.account?.data?.parsed?.info?.tokenAmount?.uiAmount) || 0;
+  try {
+    const [{ PublicKey }, { getAssociatedTokenAddressSync }] = await Promise.all([
+      import("@solana/web3.js"),
+      import("@solana/spl-token"),
+    ]);
+    const owner = new PublicKey(INCINERATOR);
+    const lpMintPk = new PublicKey(decoded.lpMint);
+    const atas = [TOKEN_PROGRAM, TOKEN_2022_PROGRAM].map((prog) =>
+      getAssociatedTokenAddressSync(lpMintPk, owner, true, new PublicKey(prog)).toBase58(),
+    );
+    const multi = await resilientRpc("getMultipleAccounts", [atas, { encoding: "jsonParsed" }]);
+    if (multi && Array.isArray(multi.value)) {
+      burned = 0;
+      for (const a of multi.value) {
+        burned += Number(a?.data?.parsed?.info?.tokenAmount?.uiAmount) || 0;
+      }
     }
+  } catch {
+    burned = null;
   }
+  // Largest holder share is secondary: one retry, then honest null.
   let largest = null;
-  if (largestRes && Array.isArray(largestRes.value) && largestRes.value.length) {
-    largest = 0;
-    for (const a of largestRes.value) {
-      const amt = Number(a.uiAmount) || 0;
-      if (amt > largest) largest = amt;
+  for (let attempt = 0; attempt < 2 && largest === null; attempt++) {
+    const largestRes = await resilientRpc("getTokenLargestAccounts", [decoded.lpMint]);
+    if (largestRes && Array.isArray(largestRes.value) && largestRes.value.length) {
+      largest = 0;
+      for (const a of largestRes.value) {
+        const amt = Number(a.uiAmount) || 0;
+        if (amt > largest) largest = amt;
+      }
     }
   }
   const pct = (n) => (n === null ? null : Math.round((n / supply) * 10000) / 100);
@@ -195,6 +213,8 @@ async function computeLpBurnUncached(mint) {
     dexId: mp.dexId,
     liquidityUsd: mp.liquidityUsd,
     method: "incinerator-balance",
-    note: "Burned share = LP held by the Solana incinerator address / total LP supply. Time-locked LP is not measured.",
+    note: burned === null
+      ? "LP burn could not be read on-chain right now — retry shortly. Nothing is estimated."
+      : "Burned share = LP held by the Solana incinerator address / total LP supply. Time-locked LP is not measured.",
   };
 }
