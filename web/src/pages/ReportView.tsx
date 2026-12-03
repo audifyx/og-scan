@@ -25,8 +25,18 @@ const fmtUsd = (n: any) => {
 const fmtNum = (n: any) => { const v = Number(n); return isFinite(v) ? v.toLocaleString() : "--"; };
 const scoreColor = (s: number) => s >= 80 ? "#22e38a" : s >= 60 ? "#b6f23d" : s >= 40 ? "#fbbf24" : "#f87171";
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export default function ReportView() {
   const { id } = useParams<{ id: string }>();
+  // /r/<id> serves two things: token reports (UUID ids) and OrbitX
+  // invite links (usernames / referral codes). A non-UUID id is an
+  // invite — render the referral landing instead of "Report not found".
+  if (id && !UUID_RE.test(id)) return <ReferralLanding code={id} />;
+  return <ReportViewInner id={id} />;
+}
+
+function ReportViewInner({ id }: { id: string | undefined }) {
   const [meta, setMeta] = useState<ReportMeta | null>(null);
   const [html, setHtml] = useState<string | null>(null);
   const [live, setLive] = useState<Live | null>(null);
@@ -240,3 +250,142 @@ const Btn = ({ children, onClick, primary, disabled }: { children: ReactNode; on
 const Centered = ({ children }: { children: ReactNode }) => (
   <div style={{ display: "grid", placeItems: "center", minHeight: "60vh", color: "#8b94a0", font: "15px system-ui", background: "#07080b" }}>{children}</div>
 );
+
+// ---------------------------------------------------------------------------
+// Referral landing for /r/<username|code> (FIX-B 2026-12-03). Invite links
+// used to dead-end on "Report not found." This resolves the inviter from
+// profiles (anon-readable), stores the EXACT referral_code in og_ref_code
+// (the key web signup's processPendingReferral reads), and shows the code
+// for the mobile app's signup field. Fees stated honestly: 0.45% with a
+// referral code vs 0.50% standard.
+// ---------------------------------------------------------------------------
+
+type Inviter = { username: string | null; display_name: string | null; avatar_url: string | null; referral_code: string | null };
+
+function ReferralLanding({ code }: { code: string }) {
+  const [state, setState] = useState<"loading" | "found" | "notfound" | "error">("loading");
+  const [inviter, setInviter] = useState<Inviter | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let on = true;
+    (async () => {
+      // Usernames are [a-z0-9_], legacy codes are hex — strip anything
+      // that could break the PostgREST or-filter.
+      const clean = code.trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+      if (!clean) {
+        if (on) setState("notfound");
+        return;
+      }
+      try {
+        const { data, error } = await supabase
+          .from("profiles")
+          .select("username, display_name, avatar_url, referral_code")
+          .or(`referral_code.ilike.${clean},username.ilike.${clean}`)
+          .limit(1)
+          .maybeSingle();
+        if (!on) return;
+        if (error) {
+          setState("error");
+          return;
+        }
+        if (!data) {
+          setState("notfound");
+          return;
+        }
+        const inv = data as Inviter;
+        setInviter(inv);
+        setState("found");
+        // Store the exact code web signup applies after sign-in.
+        const exact = inv.referral_code ?? inv.username;
+        if (exact) {
+          try {
+            localStorage.setItem("og_ref_code", exact);
+          } catch {
+            /* storage unavailable — the code is still shown + in the CTA */
+          }
+        }
+      } catch {
+        if (on) setState("error");
+      }
+    })();
+    return () => {
+      on = false;
+    };
+  }, [code]);
+
+  const shell = (children: ReactNode) => (
+    <div style={{ minHeight: "100vh", background: "#07080b", color: "#e8edf2", display: "grid", placeItems: "center", fontFamily: "Inter, system-ui, sans-serif", padding: 24 }}>
+      <div style={{ maxWidth: 460, width: "100%", textAlign: "center" }}>
+        <img src="/icon-192x192.png" alt="OrbitX" width={72} height={72} style={{ borderRadius: 18, margin: "0 auto" }} />
+        {children}
+      </div>
+    </div>
+  );
+
+  if (state === "loading") return shell(<p style={{ color: "#8b94a0", marginTop: 20 }}>Loading invite…</p>);
+
+  if (state === "error") {
+    return shell(
+      <>
+        <h1 style={{ fontSize: 24, fontWeight: 800, marginTop: 20 }}>Couldn&apos;t load this invite</h1>
+        <p style={{ color: "#8b94a0", marginTop: 10, lineHeight: 1.6 }}>Something went wrong checking the invite code. Reload to try again — the link itself may be fine.</p>
+        <div style={{ marginTop: 22 }}>
+          <Btn primary onClick={() => window.location.reload()}>Reload</Btn>
+        </div>
+      </>,
+    );
+  }
+
+  if (state === "notfound" || !inviter) {
+    return shell(
+      <>
+        <h1 style={{ fontSize: 24, fontWeight: 800, marginTop: 20 }}>Invite not found</h1>
+        <p style={{ color: "#8b94a0", marginTop: 10, lineHeight: 1.6 }}>
+          This link&apos;s code doesn&apos;t match any OrbitX user — it may have been changed, or the link may be mistyped. You can still join OrbitX without a code.
+        </p>
+        <div style={{ marginTop: 22, display: "flex", gap: 10, justifyContent: "center" }}>
+          <a href="/auth" style={btnStyle(true)}>Join OrbitX</a>
+          <a href="/" style={btnStyle(false)}>orbitx.world</a>
+        </div>
+      </>,
+    );
+  }
+
+  const name = inviter.display_name?.trim() || (inviter.username ? `@${inviter.username}` : "An OrbitX trader");
+  const exactCode = inviter.referral_code ?? inviter.username ?? code;
+  return shell(
+    <>
+      {inviter.avatar_url ? (
+        <img src={inviter.avatar_url} alt="" width={64} height={64} style={{ borderRadius: "50%", margin: "22px auto 0", objectFit: "cover" }} />
+      ) : null}
+      <h1 style={{ fontSize: 26, fontWeight: 800, marginTop: 16, lineHeight: 1.3 }}>{name} invited you to OrbitX</h1>
+      <p style={{ color: "#8b94a0", marginTop: 12, lineHeight: 1.65 }}>
+        Trade, launch, and scan Solana tokens in one app. Sign up with this invite and your trading fees drop to <b style={{ color: "#e8edf2" }}>0.45%</b> instead of 0.50% — and {name} earns 25% of the fees you pay.
+      </p>
+      <div style={{ marginTop: 22, border: "1px solid rgba(255,255,255,0.12)", borderRadius: 14, padding: "14px 16px", background: "rgba(255,255,255,0.04)" }}>
+        <div style={{ fontSize: 11, letterSpacing: 1.2, color: "#8b94a0", fontWeight: 800 }}>YOUR INVITE CODE</div>
+        <div style={{ fontSize: 22, fontWeight: 800, marginTop: 6, letterSpacing: 1 }}>{exactCode}</div>
+        <div style={{ marginTop: 10 }}>
+          <Btn
+            onClick={() => {
+              void navigator.clipboard?.writeText(exactCode).then(() => {
+                setCopied(true);
+                setTimeout(() => setCopied(false), 2000);
+              });
+            }}
+          >
+            {copied ? "Copied ✓" : "Copy code"}
+          </Btn>
+        </div>
+      </div>
+      <p style={{ color: "#8b94a0", marginTop: 14, fontSize: 13, lineHeight: 1.6 }}>
+        The code is saved on this device — it applies automatically when you sign up on the web, or enter it in the OrbitX app&apos;s signup.
+      </p>
+      <div style={{ marginTop: 22, display: "flex", gap: 10, justifyContent: "center" }}>
+        <a href={`/auth?ref=${encodeURIComponent(exactCode)}`} style={btnStyle(true)}>Join OrbitX</a>
+        <a href="/" style={btnStyle(false)}>See what OrbitX does</a>
+      </div>
+    </>,
+  );
+}
